@@ -547,6 +547,7 @@ public class NeuroVortex extends AdvancedRobot {
             double p = e.getBullet().getPower();
             double dmg = 4.0 * p + (p > 1.0 ? 2.0 * (p - 1.0) : 0.0);
             st.pendingEnergyLoss += dmg;
+            st.myDamageDealt += dmg;
             roundMyDmg += dmg;
         }
         EnemyModel model = enemyModels.get(name);
@@ -2629,10 +2630,11 @@ public class NeuroVortex extends AdvancedRobot {
         candidates.sort(Comparator.comparingDouble(st -> Point2D.distance(nextMyX, nextMyY, st.x, st.y)));
         int evalCount = candidates.size();
 
-        // 2) ScalarR exact unified Melee bullet power (aaa.E lines 524-598):
-        double bulletPower = clamp(1300.0 / Math.max(80.0, closestDist), 0.1, 2.999);
+        // 2) ScalarR-inspired unified Melee bullet power (high DPS when healthy + safe energy conservation):
+        double powerNumer = (myE > 50.0) ? 1400.0 : 1300.0;
+        double bulletPower = clamp(powerNumer / Math.max(80.0, closestDist), 0.1, 2.999);
         if (closestDist > 325.0) {
-            bulletPower = Math.min(bulletPower, myE / 15.0);
+            bulletPower = Math.min(bulletPower, myE / 11.5);
         }
         bulletPower = Math.min(bulletPower, Math.min(myE - 0.02, myE / 6.0));
         bulletPower = Math.min(bulletPower, maxEnemyE / 2.999 + 0.05);
@@ -2719,8 +2721,12 @@ public class NeuroVortex extends AdvancedRobot {
 
             if (sumW <= 1e-12) continue;
 
-            // Gentle kill-shot tie-break without distorting pure P(hit) (matches ScalarR aaa.dn.a!)
-            double killMult = (st.energy <= bulletDamage + 0.5) ? 1.15 : 1.0;
+            // Score-aware kill-bonus tie-break without distorting pure P(hit)!
+            double killMult = 1.0;
+            if (st.energy <= bulletDamage + 0.5) {
+                double expectedBonus = 0.20 * (st.myDamageDealt + st.energy);
+                killMult = 1.15 + clamp(expectedBonus / 45.0, 0.0, 0.22);
+            }
             enemyValueMult[idx] = killMult;
 
             // Emit exact angular sweep-line events [ang - halfWidth, ang + halfWidth] for EVERY in-bounds point!
@@ -2794,11 +2800,13 @@ public class NeuroVortex extends AdvancedRobot {
             }
             double pAny = 1.0 - missAll;
             double score = 0.72 * pAny + 0.28 * weightedSum;
-            // Gentle reachability tie-break right when gun is about to fire (prevents wasting cooldown switching between equal targets!)
-            if (getGunHeat() <= 0.11) {
+            // Gentle reachability tie-break within 2 ticks of firing (pre-aligns turret so zero cooldown ticks are wasted!)
+            double ghNow = getGunHeat();
+            if (ghNow <= 0.21) {
+                int ticksLeft = (ghNow <= 0.0) ? 1 : (int) Math.ceil(ghNow / 0.1);
                 double midA = Utils.normalAbsoluteAngle(ev.angle + 0.5 * span);
-                if (Math.abs(Utils.normalRelativeAngle(midA - gunH)) <= Rules.GUN_TURN_RATE_RADIANS) {
-                    score *= 1.07;
+                if (Math.abs(Utils.normalRelativeAngle(midA - gunH)) <= ticksLeft * Rules.GUN_TURN_RATE_RADIANS) {
+                    score *= (ghNow <= 0.11) ? 1.07 : 1.035;
                 }
             }
 
@@ -5790,6 +5798,7 @@ public class NeuroVortex extends AdvancedRobot {
         double estGunHeat = 3.0;
         double pendingEnergyGain = 0.0;
         double pendingEnergyLoss = 0.0;
+        double myDamageDealt = 0.0;
         int lastOrbitDir = 1;
         int lastMoveDir = 1;
         long lastScanTime = -1;
@@ -8320,12 +8329,15 @@ public class NeuroVortex extends AdvancedRobot {
                 walkingStickSmooth = (!antiHOT || bot.getRoundNum() == 0)
                         && gs.enemyHitRate.hitRateInBounds(0.0, 0.03);
 
-                tryToDisable = ms.energy > 3.0 && gs.enemyIsAlive && es.energy < 95.0
-                        && wm.moveWaves.noDangerousWavesExist()
-                        && es.gunHeat < -field.gunCoolingRate;
-                ram = tryToDisable && es.energy < 0.03;
-
                 double dist = ms.distance(es);
+                boolean safeWaves = wm.moveWaves.noDangerousWavesExist();
+                tryToDisable = ms.energy > 3.0 && gs.enemyIsAlive && es.energy < 95.0
+                        && safeWaves && es.gunHeat < -field.gunCoolingRate;
+                boolean enemyDisabled = (es.energy < 0.001);
+                boolean closeCantShoot = (es.energy < 0.099 && dist < 160.0);
+                ram = gs.enemyIsAlive && ms.energy > 2.0 && safeWaves
+                        && (enemyDisabled || closeCantShoot || (tryToDisable && es.energy < 0.03));
+
                 double advH = -Math.cos(es.heading - ms.absoluteBearing(es));
                 double advVel = es.velocity * advH;
                 if (!ram && gs.gameTime > 30 && gs.enemyIsAlive) {
@@ -9664,7 +9676,7 @@ public class NeuroVortex extends AdvancedRobot {
                     0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6, 0.55, 0.49, 0.45, 0.4, 0.35, 0.3, 0.25, 0.2,
                     0.175, 0.15, 0.125, 0.1
             };
-            private static final double FULL_POWER_DIST = 100.0;
+            private static final double FULL_POWER_DIST = 155.0;
             private static final double MIN_ENERGY = 0.05;
             private static final double BULLET_DMG_BONUS = 0.2;
 
@@ -9725,7 +9737,9 @@ public class NeuroVortex extends AdvancedRobot {
                 double myDmg = gs.myHitRate.getDamageThisRound() + myBP.dmg * myBP.hr * ticksLeft;
                 double enDmg = gs.enemyHitRate.getDamageThisRound() + enemyBP.dmg * enemyBP.hr * ticksLeft;
                 double wp = estimateWinProb(power);
-                double mySc = myDmg * (1.0 + BULLET_DMG_BONUS * wp) + pointsForWin * wp;
+                // When clearly ahead in the round, boost ONLY myDmg weight (never pointsForWin!) to harvest more Bullet Damage + 20% Bonus!
+                double dmgWeight = (!ratio && wp > 0.78 && myE > enE + 15.0) ? 1.35 : 1.0;
+                double mySc = myDmg * dmgWeight * (1.0 + BULLET_DMG_BONUS * wp) + pointsForWin * wp;
                 double enSc = enDmg * (1.0 + BULLET_DMG_BONUS * (1.0 - wp)) + pointsForWin * (1.0 - wp);
                 if (ratio) {
                     double myTot = gs.myHitRate.getApproxScore() + mySc;
