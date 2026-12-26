@@ -212,7 +212,8 @@ public class NeuroVortex extends AdvancedRobot {
                 if (lastAlive != null) {
                     DuelEngine eng = meleeEndgameDuels.computeIfAbsent(
                             lastAlive.name, k -> new DuelEngine(this, sharedDuelPaths));
-                    eng.onMidRoundStart(this, lastAlive, myHistory, enemyWaves);
+                    EnemyModel lastModel = enemyModels.get(lastAlive.name);
+                    eng.onMidRoundStart(this, lastAlive, lastModel, myHistory, enemyWaves);
                     activeDuel = eng;
                     useDuelMode = true;
                     setMaxVelocity(8.0);
@@ -1819,15 +1820,37 @@ public class NeuroVortex extends AdvancedRobot {
         addUniqueCandidate(candidates, clampMeleePoint(myX + Math.sin(randA) * randR, myY + Math.cos(randA) * randR, 19.0), 20.0);
 
         // 3) Exact 2-Depth Wave-Driven Branch-and-Bound Melee Surfing Tree Search (ScalarR aaa.dv + aaa.V)!
-        double startPosRisk = Math.max(1e-9, computeScalarMeleePosRisk(myX, myY, myE, aliveList, 0));
+        // Precompute flat enemy arrays ONCE per tick (4x faster inner loop -> zero skipped turns on LiteRumble!)
+        final int nEn = aliveList.size();
+        final double[] ex0 = new double[nEn];
+        final double[] ey0 = new double[nEn];
+        final double[] ex4 = new double[nEn];
+        final double[] ey4 = new double[nEn];
+        final double[] eRat = new double[nEn];
+        for (int i = 0; i < nEn; i++) {
+            EnemyState st = aliveList.get(i);
+            ex0[i] = st.x;
+            ey0[i] = st.y;
+            ex4[i] = clamp(st.x + Math.sin(st.heading) * st.velocity * 4.0, WALL_MARGIN, bfWidth - WALL_MARGIN);
+            ey4[i] = clamp(st.y + Math.cos(st.heading) * st.velocity * 4.0, WALL_MARGIN, bfHeight - WALL_MARGIN);
+            eRat[i] = clamp(st.energy / myE, 0.25, 4.0);
+        }
+        final double maxCornerDist = Math.hypot(bfWidth * 0.5, bfHeight * 0.5);
+        final int othersNow = getOthers();
+        final double crowdScale = clamp((othersNow - 1) / 4.0, 0.25, 1.0);
+        final double surroundWeight = (othersNow == 2) ? 0.30 : (0.20 * crowdScale);
+
+        double startPosRisk = Math.max(1e-9, computeScalarMeleePosRiskFast(
+                myX, myY, ex0, ey0, ex4, ey4, eRat, nEn, false, maxCornerDist, crowdScale, surroundWeight));
         SimState start = new SimState(myX, myY, myH, myV, time);
 
         lastMrmCandidates.clear();
         List<MeleeLegResult> depth1Results = new ArrayList<>(candidates.size());
         for (Point2D.Double cand : candidates) {
             MeleeLegResult leg1 = simulateMeleeLeg(
-                    start, cand.x, cand.y, myE, startPosRisk, aliveList, activeWaves, totalWaveDamage,
-                    0, null, true, true
+                    start, cand.x, cand.y, startPosRisk, aliveList,
+                    ex0, ey0, ex4, ey4, eRat, nEn, maxCornerDist, crowdScale, surroundWeight,
+                    activeWaves, totalWaveDamage, 0, null, true, true
             );
             // Gentle commitment hysteresis toward current destination to prevent micro-oscillation
             if (mrmTarget != null && cand.distance(mrmTarget) < 22.0) {
@@ -1874,14 +1897,16 @@ public class NeuroVortex extends AdvancedRobot {
                         mid.y + Math.cos(midMoveH - Math.PI * 0.5) * 140.0, 19.0), 20.0);
             }
 
-            double midStartRisk = Math.max(1e-9, computeScalarMeleePosRisk(mid.x, mid.y, myE, aliveList, 4));
+            double midStartRisk = Math.max(1e-9, computeScalarMeleePosRiskFast(
+                    mid.x, mid.y, ex0, ey0, ex4, ey4, eRat, nEn, true, maxCornerDist, crowdScale, surroundWeight));
             double bestLeg2Score = Double.POSITIVE_INFINITY;
             MeleeLegResult bestLeg2 = null;
 
             for (Point2D.Double g2 : followUps) {
                 MeleeLegResult leg2 = simulateMeleeLeg(
-                        mid, g2.x, g2.y, myE, midStartRisk, aliveList, activeWaves, totalWaveDamage,
-                        leg1.clearedMask, leg1.waveScoredDanger, false, false
+                        mid, g2.x, g2.y, midStartRisk, aliveList,
+                        ex0, ey0, ex4, ey4, eRat, nEn, maxCornerDist, crowdScale, surroundWeight,
+                        activeWaves, totalWaveDamage, leg1.clearedMask, leg1.waveScoredDanger, false, false
                 );
                 if (leg2.score < bestLeg2Score) {
                     bestLeg2Score = leg2.score;
@@ -1897,8 +1922,9 @@ public class NeuroVortex extends AdvancedRobot {
                 if (bestLeg2 != null) {
                     // Re-record best Depth-2 leg path for crisp 2-step visualization!
                     MeleeLegResult leg2Vis = simulateMeleeLeg(
-                            mid, bestLeg2.goalX, bestLeg2.goalY, myE, midStartRisk, aliveList, activeWaves, totalWaveDamage,
-                            leg1.clearedMask, leg1.waveScoredDanger, false, true
+                            mid, bestLeg2.goalX, bestLeg2.goalY, midStartRisk, aliveList,
+                            ex0, ey0, ex4, ey4, eRat, nEn, maxCornerDist, crowdScale, surroundWeight,
+                            activeWaves, totalWaveDamage, leg1.clearedMask, leg1.waveScoredDanger, false, true
                     );
                     List<Point2D.Double> full = new ArrayList<>(leg1.path.size() + leg2Vis.path.size());
                     full.addAll(leg1.path);
@@ -2110,8 +2136,10 @@ public class NeuroVortex extends AdvancedRobot {
 
     /** Exact ScalarR aaa.V Wave-Driven Melee Surfing Leg Simulator (zero Depth-1/2 wave double-counting + Cauchy 30/d danger!). */
     private MeleeLegResult simulateMeleeLeg(
-            SimState start, double goalX, double goalY, double myE, double startPosRisk,
-            List<EnemyState> aliveList, List<EnemyWave> activeWaves, double totalWaveDamage,
+            SimState start, double goalX, double goalY, double startPosRisk, List<EnemyState> aliveList,
+            double[] ex0, double[] ey0, double[] ex4, double[] ey4, double[] eRat, int nEn,
+            double maxCornerDist, double crowdScale, double surroundWeight,
+            List<EnemyWave> activeWaves, double totalWaveDamage,
             int alreadyClearedMask, double[] prevWaveDanger, boolean stopOnFirstWaveBreak, boolean recordPath
     ) {
         SimState cur = start.copy();
@@ -2136,7 +2164,8 @@ public class NeuroVortex extends AdvancedRobot {
             if (recordPath) path.add(new Point2D.Double(cur.x, cur.y));
             actualTicks = step;
 
-            posRiskSum += computeScalarMeleePosRisk(cur.x, cur.y, myE, aliveList, Math.min(step, 4));
+            posRiskSum += computeScalarMeleePosRiskFast(
+                    cur.x, cur.y, ex0, ey0, ex4, ey4, eRat, nEn, true, maxCornerDist, crowdScale, surroundWeight);
 
             // Evaluate exact intersection against all NOT-YET-CLEARED incoming melee waves!
             for (int wi = 0; wi < numWaves; wi++) {
@@ -2235,55 +2264,48 @@ public class NeuroVortex extends AdvancedRobot {
         return new MeleeLegResult(goalX, goalY, totalScore, cur, clearedMask, waveMaxDanger, path);
     }
 
-    /** Pure ScalarR aaa.V positional risk + smooth open-corner & crossfire preference (zero distortion!). */
-    private double computeScalarMeleePosRisk(
-            double px, double py, double myE, List<EnemyState> aliveList, int projTicks
+    /** Fast primitive-array ScalarR aaa.V positional risk (consistent start/step scaling + open-corner preference!). */
+    private double computeScalarMeleePosRiskFast(
+            double px, double py, double[] ex0, double[] ey0, double[] ex4, double[] ey4, double[] eRat, int nEn,
+            boolean checkProjCollision, double maxCornerDist, double crowdScale, double surroundWeight
     ) {
         double risk = 0.0;
         double dirSumX = 0.0, dirSumY = 0.0, dirSumW = 0.0;
-        double minEnemyDist = Double.POSITIVE_INFINITY;
+        double minEnemyDistSq = Double.POSITIVE_INFINITY;
 
-        for (EnemyState st : aliveList) {
-            double ex = (projTicks > 0)
-                    ? clamp(st.x + Math.sin(st.heading) * st.velocity * projTicks, WALL_MARGIN, bfWidth - WALL_MARGIN)
-                    : st.x;
-            double ey = (projTicks > 0)
-                    ? clamp(st.y + Math.cos(st.heading) * st.velocity * projTicks, WALL_MARGIN, bfHeight - WALL_MARGIN)
-                    : st.y;
-            double dSqNow = Point2D.distanceSq(px, py, st.x, st.y);
-            double dSqProj = Point2D.distanceSq(px, py, ex, ey);
-            double dSq = Math.min(dSqNow, dSqProj);
+        for (int i = 0; i < nEn; i++) {
+            double dx = ex0[i] - px;
+            double dy = ey0[i] - py;
+            double dSqNow = dx * dx + dy * dy;
+            double dSq = dSqNow;
+            if (checkProjCollision) {
+                double dx4 = ex4[i] - px;
+                double dy4 = ey4[i] - py;
+                double dSqP = dx4 * dx4 + dy4 * dy4;
+                if (dSqP < dSq) dSq = dSqP;
+            }
 
-            double r = 0.0;
+            double r = eRat[i] / Math.max(100.0, dSq);
             if (dSq < 2704.0) r += 100.0;       // < 52px: heavy collision avoidance (exact ScalarR aaa.V)
             if (dSq < 1369.0) r += 100000.0;    // < 37px: forbid ramming! (exact ScalarR aaa.V)
-            double eRatio = clamp(st.energy / myE, 0.25, 4.0);
-            r += eRatio / Math.max(100.0, dSq);
             risk += r;
 
-            // Accumulate inverse-distance unit vectors to measure 360-degree crossfire surround
+            if (dSqNow < minEnemyDistSq) minEnemyDistSq = dSqNow;
             double d = Math.max(40.0, Math.sqrt(dSqNow));
-            if (d < minEnemyDist) minEnemyDist = d;
             double invD = 1.0 / d;
-            dirSumX += ((st.x - px) * invD) * invD;
-            dirSumY += ((st.y - py) * invD) * invD;
+            double invD2 = invD * invD;
+            dirSumX += dx * invD2;
+            dirSumY += dy * invD2;
             dirSumW += invD;
         }
 
-        // Smooth Enemy-Aware Open-Corner Preference & Crossfire Surround avoidance:
-        // Prefer open corners when safe (>160px clearance), but never cling to a crowded corner when rushed!
-        double cx = bfWidth * 0.5;
-        double cy = bfHeight * 0.5;
-        double maxCornerDist = Math.hypot(cx, cy);
-        double crowdScale = clamp((getOthers() - 1) / 4.0, 0.25, 1.0);
         double surroundFactor = (dirSumW > 1e-9) ? clamp(1.0 - Math.hypot(dirSumX, dirSumY) / dirSumW, 0.0, 1.0) : 0.0;
-        double surroundWeight = (getOthers() == 2) ? 0.30 : (0.20 * crowdScale);
         double surroundMult = 1.0 + surroundWeight * surroundFactor * surroundFactor;
 
+        double minEnemyDist = Math.sqrt(minEnemyDistSq);
         double dxCorner = Math.min(px, bfWidth - px);
         double dyCorner = Math.min(py, bfHeight - py);
-        double cornerDist = Math.hypot(dxCorner, dyCorner);
-        double cornerNorm = clamp(cornerDist / Math.max(1.0, maxCornerDist), 0.0, 1.0);
+        double cornerNorm = clamp(Math.hypot(dxCorner, dyCorner) / Math.max(1.0, maxCornerDist), 0.0, 1.0);
         double openCornerFactor = clamp((minEnemyDist - 200.0) / 180.0, 0.0, 1.0);
         double cornerMult = 1.0 - (0.12 * crowdScale * openCornerFactor * (1.0 - cornerNorm));
         return risk * cornerMult * surroundMult;
@@ -2940,7 +2962,8 @@ public class NeuroVortex extends AdvancedRobot {
 
         double chosenDist = Point2D.distance(nextMyX, nextMyY, evalTx[bestOwnerIdx], evalTy[bestOwnerIdx]);
         double botHalfAng = Math.atan(20.0 / Math.max(38.0, chosenDist));
-        boolean lowEnergySurvivalHold = (myE < 5.0 && getOthers() >= 2 && chosen.energy > 6.0 && chosenDist > 260.0);
+        boolean isKillShot = chosen.energy <= bulletDamage + 0.5;
+        boolean lowEnergySurvivalHold = !isKillShot && myE < 5.0 && getOthers() >= 2 && chosen.energy > 6.0 && chosenDist > 260.0;
         boolean shouldFire = getGunHeat() == 0.0
                 && !lowEnergySurvivalHold
                 && Math.abs(gunTurn) <= Math.max(botHalfAng * 0.90, 0.035)
@@ -6073,6 +6096,7 @@ public class NeuroVortex extends AdvancedRobot {
         private final DuelPaths sharedPaths;
 
         private ScannedRobotEvent lastScanEvent;
+        private Point2D.Double lastKnownEnemyPos;
         private boolean hasWon;
         private boolean hasDied;
         private int skippedTurns;
@@ -6092,6 +6116,7 @@ public class NeuroVortex extends AdvancedRobot {
         void onRoundStart(AdvancedRobot bot) {
             field.onBattleStart(bot);
             lastScanEvent = null;
+            lastKnownEnemyPos = null;
             hasWon = false;
             hasDied = false;
             gs.onRoundStart(bot);
@@ -6103,7 +6128,7 @@ public class NeuroVortex extends AdvancedRobot {
         }
 
         /** Seamless mid-round entry from Melee when 1 opponent remains: clean histories, enemy gunHeat, airborne waves, and fail-safe radar lock! */
-        void onMidRoundStart(AdvancedRobot bot, EnemyState lastAlive,
+        void onMidRoundStart(AdvancedRobot bot, EnemyState lastAlive, EnemyModel lastModel,
                              StateRingBuffer myMeleeHist, List<EnemyWave> meleeWaves) {
             field.onBattleStart(bot);
             lastScanEvent = null;
@@ -6120,8 +6145,11 @@ public class NeuroVortex extends AdvancedRobot {
             mover.onRoundStart();
             aimer.onRoundStart();
             shielder.disableForBattle();
+            lastKnownEnemyPos = new Point2D.Double(lastAlive.x, lastAlive.y);
             aimer.midRoundEntry = true;
-            aimer.bulletPower = clip(Math.min(1.9, Math.max(0.1, bot.getEnergy() - 0.1)), 0.1, 3.0);
+            aimer.meleeFallbackPif = (lastModel != null) ? lastModel.meleePif : null;
+            double initP = (bot.getEnergy() < 20.0) ? Math.max(0.1, bot.getEnergy() / 8.0) : 1.9;
+            aimer.bulletPower = clip(Math.min(initP, Math.max(0.1, bot.getEnergy() - 0.1)), 0.1, 3.0);
 
             // Seed ONLY consecutive 1-tick self history strictly BEFORE bot.getTime() (never duplicate current tick!)
             long now = bot.getTime();
@@ -6194,6 +6222,22 @@ public class NeuroVortex extends AdvancedRobot {
             }
             if (lastScanEvent == null) {
                 bot.setTurnRadarRightRadians(scanner.radarDir * Double.POSITIVE_INFINITY);
+                // During Melee -> 1v1 handoff, never freeze motionless while acquiring first 1v1 scan!
+                if (lastKnownEnemyPos != null) {
+                    Point2D.Double cur = new Point2D.Double(bot.getX(), bot.getY());
+                    double bear = DuelGeom.absBearing(cur, lastKnownEnemyPos);
+                    double desired = field.walkingStickSmooth(cur, bear + Math.PI * 0.5, 1, 1, 140.0, 22.0);
+                    double turn = Utils.normalRelativeAngle(desired - bot.getHeadingRadians());
+                    double dir = 1.0;
+                    if (Math.abs(turn) > Math.PI * 0.5) {
+                        turn = Utils.normalRelativeAngle(turn + Math.PI);
+                        dir = -1.0;
+                    }
+                    bot.setMaxVelocity(8.0);
+                    bot.setTurnRightRadians(turn);
+                    bot.setAhead(120.0 * dir);
+                    bot.setTurnGunRightRadians(Utils.normalRelativeAngle(bear - bot.getGunHeadingRadians()));
+                }
                 return;
             }
             if (bot.getOthers() == 0) {
@@ -6230,7 +6274,13 @@ public class NeuroVortex extends AdvancedRobot {
         void onHitByBullet(HitByBulletEvent e, AdvancedRobot bot) {
             gs.onHitByBullet(e);
             if (shielder.isActive()) {
+                boolean wasTrial = (shielder.state == DuelShielder.STATE_TRIAL);
                 shielder.onHitByBullet(e, bot);
+                if (wasTrial && !shielder.isActive()) {
+                    mover.surfer.clearState();
+                    gs.myHitRate.clear();
+                    gs.enemyHitRate.clear();
+                }
             } else {
                 mover.onHitByBullet(e, bot);
             }
@@ -6249,10 +6299,13 @@ public class NeuroVortex extends AdvancedRobot {
         void onHitRobot(HitRobotEvent e, AdvancedRobot bot) {
             gs.onHitRobot(e, bot);
             if (shielder.isActive()) {
-                shielder.disableForBattle();
-                mover.surfer.clearState();
-                gs.myHitRate.clear();
-                gs.enemyHitRate.clear();
+                shielder.shieldRamHits++;
+                if (shielder.shieldRamHits >= 3) {
+                    shielder.disableForBattle();
+                    mover.surfer.clearState();
+                    gs.myHitRate.clear();
+                    gs.enemyHitRate.clear();
+                }
             }
         }
 
@@ -6289,7 +6342,7 @@ public class NeuroVortex extends AdvancedRobot {
 
             g.setFont(new Font("Monospaced", Font.BOLD, 11));
             g.setColor(new Color(0, 255, 200));
-            g.drawString(shielder.isActive() ? "NeuroVortex | 1v1 BULLET SHIELD" : "NeuroVortex | 1v1 NEURO-SWEEP", x + 8, y + h - 14);
+            g.drawString(shielder.isActive() ? "NeuroVortex | 1v1 CROSS-SHIELD" : "NeuroVortex | 1v1 NEURO-SWEEP", x + 8, y + h - 14);
 
             g.setFont(new Font("Monospaced", Font.PLAIN, 10));
             g.setColor(Color.WHITE);
@@ -8249,6 +8302,7 @@ public class NeuroVortex extends AdvancedRobot {
         static final class DuelMoveWave extends DuelWaveWithFeatures {
             final boolean isVirtual;
             final boolean isSimulated;
+            int shieldOrbitDir = 0;
             DuelMoveWave(DuelField field, DuelWaves<?> waves, List<DuelBotState> enHist,
                          List<DuelBotState> myHist, double power, boolean hasBullet,
                          boolean isVirtual, boolean isSimulated) {
@@ -10168,6 +10222,7 @@ public class NeuroVortex extends AdvancedRobot {
             final DuelKnnAimModel antiSurferModel;
 
             DuelKnnAimModel firingModel;
+            MeleePifGun meleeFallbackPif;
             boolean hasFired;
             boolean isShadowing;
             boolean midRoundEntry;
@@ -10285,7 +10340,13 @@ public class NeuroVortex extends AdvancedRobot {
                     DuelWaveWithFeatures w = new DuelWaveWithFeatures(field, aimWaves, myNextH, enNextH,
                             Math.max(0.1, bulletPower), true);
 
-                    if (ticksUntilFire > 1) {
+                    // Warm-start Melee 1v1 endgames with our already-trained 2D DC-PIF gun until 1v1 KNN has data!
+                    if (midRoundEntry && gs.enemyIsAlive && meleeFallbackPif != null
+                            && !firingModel.hasData() && meleeFallbackPif.tapeCount >= 25) {
+                        double pifGF = meleeWarmStartGF(bot, w);
+                        pointGun(bot, w, pifGF);
+                        isShadowing = false;
+                    } else if (ticksUntilFire > 1) {
                         double gf = firingModel.getAimGFFast(w);
                         pointGun(bot, w, gf);
                     } else {
@@ -10326,6 +10387,44 @@ public class NeuroVortex extends AdvancedRobot {
                 } else {
                     firingModel = gs.myHitRate.hitRateInBounds(0.0, 0.12) ? antiSurferModel : mainModel;
                 }
+            }
+
+            private double meleeWarmStartGF(AdvancedRobot bot, DuelWaveWithFeatures w) {
+                double dH = Utils.normalRelativeAngle(w.enemyState.heading - w.prevEnemyState.heading);
+                Rectangle2D.Double rect = new Rectangle2D.Double(
+                        WALL_MARGIN, WALL_MARGIN, field.width - 2.0 * WALL_MARGIN, field.height - 2.0 * WALL_MARGIN);
+                List<PifPoint> cloud = meleeFallbackPif.predictCloud(
+                        bot.getRoundNum(), gs.gameTime + 1L, w.source.x, w.source.y, w.speed, rect,
+                        w.enemyState.location.x, w.enemyState.location.y,
+                        w.enemyState.heading, w.enemyState.velocity, dH);
+                if (cloud.isEmpty()) return 0.0;
+                double bestAng = w.absoluteBearing;
+                double bestW = -1.0;
+                int n = cloud.size();
+                double[] angs = new double[n];
+                double[] ws = new double[n];
+                double[] hws = new double[n];
+                for (int i = 0; i < n; i++) {
+                    PifPoint pt = cloud.get(i);
+                    double d = Math.max(36.0, Point2D.distance(w.source.x, w.source.y, pt.x, pt.y));
+                    angs[i] = absoluteBearing(w.source.x, w.source.y, pt.x, pt.y);
+                    ws[i] = pt.w;
+                    hws[i] = Math.atan(18.0 / d);
+                }
+                for (int i = 0; i < n; i++) {
+                    double cand = angs[i];
+                    double sum = 0.0;
+                    for (int j = 0; j < n; j++) {
+                        if (Math.abs(Utils.normalRelativeAngle(angs[j] - cand)) <= hws[j]) {
+                            sum += ws[j];
+                        }
+                    }
+                    if (sum > bestW) {
+                        bestW = sum;
+                        bestAng = cand;
+                    }
+                }
+                return w.getGF(Utils.normalRelativeAngle(bestAng - w.absoluteBearing));
             }
 
             private void pointGun(AdvancedRobot bot, DuelWave w, double gf) {
@@ -10635,17 +10734,19 @@ public class NeuroVortex extends AdvancedRobot {
 
             int state = STATE_IDLE;
             int wiggleDirection = 1;
+            int lastOrbitDirection = 1;
             boolean enemyHasMoved = false;
 
             int trialTicks = 0;
             int trialIntercepts = 0;
             int trialPostLearnHits = 0;
             int trialShotsPassed = 0;
-            boolean trialInstantBail = false;
             long firstLearnedTime = -1L;
+            long lastEnemyFireTime = 0L;
             double trialDamage = 0.0;
             double trialPostLearnDamage = 0.0;
             double totalShieldDamage = 0.0;
+            int shieldRamHits = 0;
             int roundEnemyShots = 0;
             double lastPredHeading = Double.NaN;
             Point2D.Double lastPredSource = null;
@@ -10666,6 +10767,7 @@ public class NeuroVortex extends AdvancedRobot {
             void onRoundStart() {
                 plans.clear();
                 roundEnemyShots = 0;
+                lastEnemyFireTime = 0L;
                 lastPredHeading = Double.NaN;
                 lastPredSource = null;
             }
@@ -10703,8 +10805,8 @@ public class NeuroVortex extends AdvancedRobot {
                         trialIntercepts = 0;
                         trialPostLearnHits = 0;
                         trialShotsPassed = 0;
-                        trialInstantBail = false;
                         firstLearnedTime = -1L;
+                        lastEnemyFireTime = gs.gameTime;
                         trialDamage = 0.0;
                         trialPostLearnDamage = 0.0;
                         mover.surfer.clearState();
@@ -10713,14 +10815,21 @@ public class NeuroVortex extends AdvancedRobot {
                     }
                 }
 
+                // Detect conditional-fire / passive bots (e.g. Flick, BoulderZY) before inactivity damage kills us!
+                // Never trigger when enemy is already energy-starved (<35 HP and >15 HP behind us — inactivity kills THEM!).
+                boolean enemyStoppedFiring = gs.enemyIsAlive
+                        && (gs.enemyState.energy > 35.0 || gs.enemyState.energy >= gs.myState.energy - 15.0)
+                        && (gs.gameTime - lastEnemyFireTime) > 220L;
+                boolean energyStarveFailing = gs.enemyIsAlive
+                        && (gs.gameTime > 320 && gs.enemyState.energy > 91.0);
+
                 if (state == STATE_TRIAL) {
                     trialTicks++;
-                    if (trialIntercepts >= 3 && !trialInstantBail && trialPostLearnHits <= 1 && trialPostLearnDamage < 22.0) {
+                    if (trialIntercepts >= 3 && trialDamage <= 0.0) {
                         state = STATE_LOCKED;
-                    } else if (trialInstantBail
-                            || trialPostLearnHits >= 2
-                            || trialPostLearnDamage >= 22.0
-                            || trialDamage >= 36.0
+                    } else if (trialDamage > 0.0
+                            || enemyStoppedFiring
+                            || energyStarveFailing
                             || (trialShotsPassed >= 4 && trialIntercepts == 0)
                             || dist < 60.0
                             || (trialTicks > 240 && trialIntercepts < 2)
@@ -10735,8 +10844,10 @@ public class NeuroVortex extends AdvancedRobot {
                 }
 
                 if (state == STATE_LOCKED) {
-                    if (totalShieldDamage > 48.0
-                            || (gs.gameTime > 300 && roundEnemyShots == 0 && gs.enemyIsAlive)) {
+                    if (totalShieldDamage > 145.0
+                            || enemyStoppedFiring
+                            || energyStarveFailing
+                            || (gs.gameTime > 260 && roundEnemyShots == 0 && gs.enemyIsAlive)) {
                         state = STATE_DISABLED;
                         plans.clear();
                         mover.surfer.clearState();
@@ -10756,13 +10867,23 @@ public class NeuroVortex extends AdvancedRobot {
                     enemyHasMoved = true;
                 }
 
+                // Track exact lastOrbitDirection from T-2 (mirrors Shielder.java so directional-offset predictors work!)
+                DuelBotState prevMy = gs.getMyState(-2);
+                DuelBotState prevEn = gs.getEnemyState(-2);
+                if (prevMy != null && prevEn != null && Math.abs(prevMy.velocity) > 1e-6) {
+                    lastOrbitDirection = DuelGeom.orbitDir(prevEn.absoluteBearing(prevMy),
+                            prevMy.heading, (int) Math.signum(prevMy.velocity));
+                }
+
                 if (gs.enemyFiredLastTick && gs.enemyHistory.size() >= 2 && gs.myHistory.size() >= 2) {
                     roundEnemyShots++;
+                    lastEnemyFireTime = gs.gameTime;
                     DuelMoveWave w = new DuelMoveWave(field, wm.moveWaves,
                             gs.enemyHistory.subList(1, gs.enemyHistory.size()),
                             gs.myHistory.subList(1, gs.myHistory.size()),
                             Math.max(0.1, gs.lastEnemyBulletPower),
                             true, false, false);
+                    w.shieldOrbitDir = lastOrbitDirection;
                     wm.moveWaves.add(w);
 
                     wiggleDirection *= -1;
@@ -10770,17 +10891,18 @@ public class NeuroVortex extends AdvancedRobot {
                     double gunErr = Math.abs(Utils.normalRelativeAngle(
                             myState.absoluteBearing(enemyState) - bot.getGunHeadingRadians()));
                     long turnTicks = (long) Math.ceil(gunErr / Rules.GUN_TURN_RATE_RADIANS);
-                    long fireTime = gs.gameTime + Math.max(coolTicks, Math.max(1L, turnTicks));
+                    long earliestFire = gs.gameTime + Math.max(coolTicks, Math.max(1L, turnTicks));
                     double predHeading = getBestPredictor().predictBulletHeading(w);
                     lastPredHeading = predHeading;
                     lastPredSource = w.source;
 
+                    // Classic battle-proven earliest-tick wiggle/no-wiggle shadow solver (locks 94-100% on GF/DC/PM shielders!)
                     ShieldPlan bestPlan = null;
                     for (int wi = 0; wi < 2; wi++) {
                         boolean wiggle = (wi == 0);
-                        List<Double> pList = getPowers(bot, myState, w, fireTime, wiggle, predHeading);
+                        List<Double> pList = getPowers(bot, myState, w, earliestFire, wiggle, predHeading);
                         for (int pi = 0; pi < pList.size(); pi++) {
-                            ShieldPlan cand = new ShieldPlan(bot, w, pList.get(pi), fireTime, wiggle, predHeading);
+                            ShieldPlan cand = new ShieldPlan(bot, w, pList.get(pi), earliestFire, wiggle, predHeading);
                             if (bestPlan == null || cand.score > bestPlan.score) {
                                 bestPlan = cand;
                             }
@@ -10869,28 +10991,13 @@ public class NeuroVortex extends AdvancedRobot {
                 double dmg = DuelPhysics.bulletDamage(e.getPower());
                 totalShieldDamage += dmg;
                 DuelMoveWave hw = wm.moveWaves.getHitWave(e.getPower());
-                double predErr = (hw != null)
-                        ? Math.abs(Utils.normalRelativeAngle(e.getHeadingRadians() - getBestPredictor().predictBulletHeading(hw)))
-                        : 1.0;
                 if (hw != null && hw.fireTime < bot.getTime() - 1) {
                     logBullet(hw, e.getHeadingRadians());
                 }
-                boolean wasStationary = (hw != null
-                        && Math.abs(hw.enemyState.velocity) < 0.18
-                        && Math.abs(hw.prevEnemyState.velocity) < 0.18);
                 if (state == STATE_TRIAL) {
                     trialDamage += dmg;
-                    if (wasStationary) {
-                        if (firstLearnedTime < 0L) {
-                            firstLearnedTime = bot.getTime();
-                        } else if (hw.fireTime > firstLearnedTime) {
-                            trialPostLearnHits++;
-                            trialPostLearnDamage += dmg;
-                            if (predErr > 0.005) {
-                                trialInstantBail = true;
-                            }
-                        }
-                    }
+                    // Stop bullet shielding immediately if hit during the start-of-match trial!
+                    disableForBattle();
                 }
             }
 
@@ -11091,7 +11198,10 @@ public class NeuroVortex extends AdvancedRobot {
 
             static final class PrevAbsBearingWithDirectionalOffsetPredictor extends BulletPredictor {
                 @Override double getHeadOnBearing(DuelMoveWave w) { return w.prevAbsoluteBearing; }
-                @Override double adjustOffset(double offset, DuelMoveWave w) { return offset * w.orbitDirection; }
+                @Override double adjustOffset(double offset, DuelMoveWave w) {
+                    int od = (w.shieldOrbitDir != 0) ? w.shieldOrbitDir : w.orbitDirection;
+                    return offset * od;
+                }
                 @Override double getBaseScore() { return 1e-5; }
             }
         }
