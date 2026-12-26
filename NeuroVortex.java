@@ -2820,8 +2820,11 @@ public class NeuroVortex extends AdvancedRobot {
                     tx, ty, th, st.velocity, st.dHeading
             );
 
-            // Fuse Neural Network intelligence gently into the 2D DC-PIF cloud!
+            // Fuse SwiGLU-RMSNorm Neural Network intelligence via Entropy-Calibrated Attention into 2D DC-PIF cloud!
             boolean nnReady = (model.mainGunNN.trainSteps >= 12 || (globalMeleeNN != null && globalMeleeNN.trainSteps >= 25));
+            double nnConf = Math.max(model.mainGunNN.lastConfidence,
+                    (globalMeleeNN != null && model.mainGunNN.trainSteps < 30) ? globalMeleeNN.lastConfidence * 0.75 : 0.0);
+            double nnAlpha = 0.10 + 0.18 * nnConf;
             double sumW = 0.0;
             if (nnReady) {
                 for (PifPoint pt : cloud) {
@@ -2829,7 +2832,7 @@ public class NeuroVortex extends AdvancedRobot {
                     double off = Utils.normalRelativeAngle(pAng - absBearing);
                     double gf = clamp((off * orbitDir) / Math.max(0.06, naiveMEA), -1.0, 1.0);
                     double nnNorm = nnProbs[gfToBin(gf)] / maxNN;
-                    pt.w *= (0.86 + 0.28 * nnNorm);
+                    pt.w *= ((1.0 - nnAlpha) + 2.0 * nnAlpha * nnNorm);
                     sumW += pt.w;
                 }
             } else {
@@ -3695,43 +3698,57 @@ public class NeuroVortex extends AdvancedRobot {
     // =========================================================================
     // ONLINE ADAM RESIDUAL NEURAL NETWORK (21 -> 36 -> 24 -> 47 SOFTMAX)
     // =========================================================================
+    // =========================================================================
+    // MODERN FOUNDATION-MODEL NEURAL BACKBONE:
+    // Online Z-Norm + SiLU + Pre-RMSNorm + SwiGLU Gated Residual Block +
+    // Decoupled AdamW w/ Warmup + Prioritized Experience Replay (PER)
+    // =========================================================================
     private static final class ResidualMLP {
         private final int inDim;
         private final int h1Dim;
         private final int h2Dim;
         private final int outDim;
 
-        // Weights & Biases
-        private final double[][] w1, w2, w3;
-        private final double[] b1, b2, b3;
+        // Online feature standardization (EMA mean & variance)
+        private final double[] featMean;
+        private final double[] featVar;
+        private final double[] xNorm;
+        private int featCount = 0;
 
-        // Adam first (m) and second (v) moment estimates
-        private final double[][] mw1, mw2, mw3;
-        private final double[][] vw1, vw2, vw3;
-        private final double[] mb1, mb2, mb3;
-        private final double[] vb1, vb2, vb3;
+        // Layer 1 (in -> h1, SiLU), RMSNorm1 (gamma), SwiGLU Layer 2 (gate + value, h1 -> h2), Output (h2 -> out)
+        private final double[][] w1, wg, wv, w3;
+        private final double[] b1, rmsG1, bg, bv, b3;
 
-        // Mini-batch gradient accumulators (clean low-variance Adam updates!)
-        private final double[][] gw1, gw2, gw3;
-        private final double[] gb1, gb2, gb3;
+        // AdamW first (m) and second (v) moment estimates
+        private final double[][] mw1, mwg, mwv, mw3;
+        private final double[][] vw1, vwg, vwv, vw3;
+        private final double[] mb1, mRmsG1, mbg, mbv, mb3;
+        private final double[] vb1, vRmsG1, vbg, vbv, vb3;
 
-        // Forward-pass scratchpads (zero-allocation per forward pass!)
-        private final double[] z1, a1, z2, a2, logits, probs;
-        private final double[] dLogits, dA2, dA1;
+        // Mini-batch gradient accumulators
+        private final double[][] gw1, gwg, gwv, gw3;
+        private final double[] gb1, gRmsG1, gbg, gbv, gb3;
 
-        // Experience Replay Ring Buffer
+        // Forward/backward scratchpads (zero-allocation per pass!)
+        private final double[] z1, s1, a1, n1, zg, sg, siluG, zv, a2, logits, probs;
+        private final double[] dLogits, dA2, dN1, dA1;
+        private double lastInvRms = 1.0;
+
+        // Prioritized Experience Replay (PER) Ring Buffer
         private static final int REPLAY_CAP = 320;
         private final double[][] replayX = new double[REPLAY_CAP][];
         private final double[] replayGF = new double[REPLAY_CAP];
         private final double[] replayHalfW = new double[REPLAY_CAP];
         private final double[] replayWeight = new double[REPLAY_CAP];
+        private final double[] replayPrio = new double[REPLAY_CAP];
         private int replayCount = 0;
         private int replayHead = 0;
 
         private final double learningRate;
         private final double beta1;
         private final double beta2;
-        private final double l2Decay;
+        private final double weightDecay;
+        private final double logOutDim;
         private final Random rng;
 
         private long adamStep = 0;
@@ -3739,9 +3756,10 @@ public class NeuroVortex extends AdvancedRobot {
         private double b2Pow = 1.0;
 
         int trainSteps = 0;
-        double emaLoss = Math.log(NUM_BINS);
+        double emaLoss;
+        double lastConfidence = 0.0;
 
-        ResidualMLP(int inDim, int h1Dim, int h2Dim, int outDim, double lr, double beta1, double l2Decay, long seed) {
+        ResidualMLP(int inDim, int h1Dim, int h2Dim, int outDim, double lr, double beta1, double weightDecay, long seed) {
             this.inDim = inDim;
             this.h1Dim = h1Dim;
             this.h2Dim = h2Dim;
@@ -3749,13 +3767,24 @@ public class NeuroVortex extends AdvancedRobot {
             this.learningRate = lr;
             this.beta1 = beta1;
             this.beta2 = 0.99;
-            this.l2Decay = l2Decay;
+            this.weightDecay = weightDecay;
+            this.logOutDim = Math.log(outDim);
+            this.emaLoss = this.logOutDim;
             this.rng = new Random(seed);
+
+            featMean = new double[inDim];
+            featVar = new double[inDim];
+            Arrays.fill(featVar, 1.0);
+            xNorm = new double[inDim];
 
             w1 = new double[h1Dim][inDim];
             b1 = new double[h1Dim];
-            w2 = new double[h2Dim][h1Dim];
-            b2 = new double[h2Dim];
+            rmsG1 = new double[h1Dim];
+            Arrays.fill(rmsG1, 1.0);
+            wg = new double[h2Dim][h1Dim];
+            bg = new double[h2Dim];
+            wv = new double[h2Dim][h1Dim];
+            bv = new double[h2Dim];
             w3 = new double[outDim][h2Dim];
             b3 = new double[outDim];
 
@@ -3763,11 +3792,18 @@ public class NeuroVortex extends AdvancedRobot {
             vw1 = new double[h1Dim][inDim];
             mb1 = new double[h1Dim];
             vb1 = new double[h1Dim];
+            mRmsG1 = new double[h1Dim];
+            vRmsG1 = new double[h1Dim];
 
-            mw2 = new double[h2Dim][h1Dim];
-            vw2 = new double[h2Dim][h1Dim];
-            mb2 = new double[h2Dim];
-            vb2 = new double[h2Dim];
+            mwg = new double[h2Dim][h1Dim];
+            vwg = new double[h2Dim][h1Dim];
+            mbg = new double[h2Dim];
+            vbg = new double[h2Dim];
+
+            mwv = new double[h2Dim][h1Dim];
+            vwv = new double[h2Dim][h1Dim];
+            mbv = new double[h2Dim];
+            vbv = new double[h2Dim];
 
             mw3 = new double[outDim][h2Dim];
             vw3 = new double[outDim][h2Dim];
@@ -3776,28 +3812,38 @@ public class NeuroVortex extends AdvancedRobot {
 
             gw1 = new double[h1Dim][inDim];
             gb1 = new double[h1Dim];
-            gw2 = new double[h2Dim][h1Dim];
-            gb2 = new double[h2Dim];
+            gRmsG1 = new double[h1Dim];
+            gwg = new double[h2Dim][h1Dim];
+            gbg = new double[h2Dim];
+            gwv = new double[h2Dim][h1Dim];
+            gbv = new double[h2Dim];
             gw3 = new double[outDim][h2Dim];
             gb3 = new double[outDim];
 
             z1 = new double[h1Dim];
+            s1 = new double[h1Dim];
             a1 = new double[h1Dim];
-            z2 = new double[h2Dim];
+            n1 = new double[h1Dim];
+            zg = new double[h2Dim];
+            sg = new double[h2Dim];
+            siluG = new double[h2Dim];
+            zv = new double[h2Dim];
             a2 = new double[h2Dim];
             logits = new double[outDim];
             probs = new double[outDim];
             dLogits = new double[outDim];
             dA2 = new double[h2Dim];
+            dN1 = new double[h1Dim];
             dA1 = new double[h1Dim];
 
-            initHe(w1, inDim);
-            initHe(w2, h1Dim);
-            initHe(w3, h2Dim);
+            initHe(w1, inDim, 0.70);
+            initHe(wg, h1Dim, 0.55);
+            initHe(wv, h1Dim, 0.55);
+            initHe(w3, h2Dim, 0.50);
         }
 
-        private void initHe(double[][] w, int fanIn) {
-            double scale = Math.sqrt(2.0 / fanIn) * 0.6;
+        private void initHe(double[][] w, int fanIn, double mult) {
+            double scale = Math.sqrt(2.0 / fanIn) * mult;
             for (int i = 0; i < w.length; i++) {
                 for (int j = 0; j < w[i].length; j++) {
                     w[i][j] = rng.nextGaussian() * scale;
@@ -3805,34 +3851,87 @@ public class NeuroVortex extends AdvancedRobot {
             }
         }
 
-        /** Forward pass returning a fresh copy of the 47-bin probability distribution. */
+        private void updateFeatureStats(double[] x) {
+            featCount++;
+            double alpha = (featCount < 40) ? (1.0 / featCount) : 0.025;
+            for (int j = 0; j < inDim; j++) {
+                double d = x[j] - featMean[j];
+                featMean[j] += alpha * d;
+                featVar[j] = (1.0 - alpha) * featVar[j] + alpha * d * d;
+            }
+        }
+
+        private void normalizeInput(double[] x) {
+            if (featCount < 8) {
+                for (int j = 0; j < inDim; j++) {
+                    xNorm[j] = clamp(x[j], -4.0, 4.0);
+                }
+            } else {
+                for (int j = 0; j < inDim; j++) {
+                    double std = Math.sqrt(Math.max(0.04, featVar[j]));
+                    xNorm[j] = clamp((x[j] - featMean[j]) / std, -4.0, 4.0);
+                }
+            }
+        }
+
+        /** Forward pass returning a fresh copy of the 47-bin probability distribution and updating lastConfidence. */
         double[] predict(double[] x) {
             forward(x);
+            double entropy = 0.0;
+            for (int k = 0; k < outDim; k++) {
+                double p = probs[k];
+                if (p > 1e-9) entropy -= p * Math.log(p);
+            }
+            double sharpness = clamp(1.0 - entropy / logOutDim, 0.0, 1.0);
+            double skill = clamp((logOutDim - emaLoss) / 2.0, 0.0, 1.0);
+            lastConfidence = clamp(0.45 * sharpness + 0.55 * Math.sqrt(sharpness * skill), 0.0, 1.0);
             return Arrays.copyOf(probs, outDim);
         }
 
         private void forward(double[] x) {
-            // Layer 1: inDim -> h1Dim (LeakyReLU)
+            normalizeInput(x);
+
+            // Layer 1: inDim -> h1Dim (SiLU / Swish)
+            double sumSq = 0.0;
             for (int i = 0; i < h1Dim; i++) {
                 double sum = b1[i];
                 double[] row = w1[i];
                 for (int j = 0; j < inDim; j++) {
-                    sum += row[j] * x[j];
+                    sum += row[j] * xNorm[j];
                 }
                 z1[i] = sum;
-                a1[i] = (sum > 0.0) ? sum : (0.1 * sum);
+                double sig = 1.0 / (1.0 + Math.exp(-clamp(sum, -15.0, 15.0)));
+                s1[i] = sig;
+                double act = sum * sig;
+                a1[i] = act;
+                sumSq += act * act;
             }
 
-            // Layer 2: h1Dim -> h2Dim (LeakyReLU + residual skip from first h2Dim of a1)
+            // Pre-Norm RMSNorm (LLaMA 3 / Gemma 2 standard)
+            double invRms = 1.0 / Math.sqrt(sumSq / h1Dim + 1e-5);
+            lastInvRms = invRms;
+            for (int i = 0; i < h1Dim; i++) {
+                n1[i] = a1[i] * invRms * rmsG1[i];
+            }
+
+            // Layer 2: SwiGLU Gated Residual Block (SiLU(Wg * n1) * (Wv * n1) + residual skip)
             for (int i = 0; i < h2Dim; i++) {
-                double sum = b2[i];
-                double[] row = w2[i];
+                double sgSum = bg[i];
+                double svSum = bv[i];
+                double[] rg = wg[i];
+                double[] rv = wv[i];
                 for (int j = 0; j < h1Dim; j++) {
-                    sum += row[j] * a1[j];
+                    double nv = n1[j];
+                    sgSum += rg[j] * nv;
+                    svSum += rv[j] * nv;
                 }
-                z2[i] = sum;
-                double act = (sum > 0.0) ? sum : (0.1 * sum);
-                a2[i] = act + 0.35 * a1[i];
+                zg[i] = sgSum;
+                double sig = 1.0 / (1.0 + Math.exp(-clamp(sgSum, -15.0, 15.0)));
+                sg[i] = sig;
+                double gAct = sgSum * sig;
+                siluG[i] = gAct;
+                zv[i] = svSum;
+                a2[i] = gAct * svSum + 0.35 * n1[i];
             }
 
             // Output Layer: h2Dim -> outDim Softmax
@@ -3859,50 +3958,75 @@ public class NeuroVortex extends AdvancedRobot {
             }
         }
 
-        /** Adds a new observation to replay memory and performs ONE clean mini-batch Adam update. */
+        /** Adds observation to Prioritized Experience Replay (PER) and performs ONE clean AdamW mini-batch update. */
         void trainSample(double[] x, double targetGF, double halfWidthGF, double weight, int replaySamples) {
-            replayX[replayHead] = Arrays.copyOf(x, inDim);
-            replayGF[replayHead] = targetGF;
-            replayHalfW[replayHead] = halfWidthGF;
-            replayWeight[replayHead] = weight;
+            updateFeatureStats(x);
+            int curSlot = replayHead;
+            replayX[curSlot] = Arrays.copyOf(x, inDim);
+            replayGF[curSlot] = targetGF;
+            replayHalfW[curSlot] = halfWidthGF;
+            replayWeight[curSlot] = weight;
             replayHead = (replayHead + 1) % REPLAY_CAP;
             if (replayCount < REPLAY_CAP) replayCount++;
 
             zeroGrads();
             double totalWeight = weight;
             double loss = accumulateGrad(x, targetGF, halfWidthGF, weight);
+            replayPrio[curSlot] = Math.pow(Math.max(0.05, loss) + 0.15, 0.65);
             emaLoss = 0.94 * emaLoss + 0.06 * loss;
             trainSteps++;
 
             if (replayCount > 2) {
                 int reps = Math.min(replaySamples, replayCount);
                 for (int r = 0; r < reps; r++) {
-                    double u = rng.nextDouble();
-                    int age = (int) (u * u * replayCount);
-                    int idx = (replayHead - 1 - age + REPLAY_CAP * 2) % REPLAY_CAP;
+                    int idx;
+                    if ((r & 1) == 0 && replayCount >= 6) {
+                        // Tournament Prioritized Experience Replay: pick highest surprise-loss among 4 candidates!
+                        int bestIdx = rng.nextInt(replayCount);
+                        double bestP = replayPrio[bestIdx];
+                        for (int t = 0; t < 3; t++) {
+                            int cand = rng.nextInt(replayCount);
+                            if (replayPrio[cand] > bestP) {
+                                bestP = replayPrio[cand];
+                                bestIdx = cand;
+                            }
+                        }
+                        idx = bestIdx;
+                    } else {
+                        // Recency-biased replay to track non-stationary opponent adaptation
+                        double u = rng.nextDouble();
+                        int age = (int) (u * u * replayCount);
+                        idx = (replayHead - 1 - age + REPLAY_CAP * 2) % REPLAY_CAP;
+                    }
                     double rw = replayWeight[idx] * 0.7;
-                    accumulateGrad(replayX[idx], replayGF[idx], replayHalfW[idx], rw);
+                    double rLoss = accumulateGrad(replayX[idx], replayGF[idx], replayHalfW[idx], rw);
+                    replayPrio[idx] = Math.pow(Math.max(0.05, rLoss) + 0.15, 0.65);
                     totalWeight += rw;
                 }
             }
 
-            applyAdamStep(1.0 / Math.max(1e-6, totalWeight));
+            applyAdamWStep(1.0 / Math.max(1e-6, totalWeight));
         }
 
         private void zeroGrads() {
             Arrays.fill(gb1, 0.0);
-            Arrays.fill(gb2, 0.0);
+            Arrays.fill(gRmsG1, 0.0);
+            Arrays.fill(gbg, 0.0);
+            Arrays.fill(gbv, 0.0);
             Arrays.fill(gb3, 0.0);
             for (int i = 0; i < h1Dim; i++) Arrays.fill(gw1[i], 0.0);
-            for (int i = 0; i < h2Dim; i++) Arrays.fill(gw2[i], 0.0);
+            for (int i = 0; i < h2Dim; i++) {
+                Arrays.fill(gwg[i], 0.0);
+                Arrays.fill(gwv[i], 0.0);
+            }
             for (int i = 0; i < outDim; i++) Arrays.fill(gw3[i], 0.0);
         }
 
         private double accumulateGrad(double[] x, double targetGF, double halfWidthGF, double sampleWeight) {
             forward(x);
 
-            // Build sharp Gaussian soft target distribution centered at targetGF
-            double sigma = Math.max(0.055, halfWidthGF * 0.90);
+            // Sharp Gaussian soft-label target distribution centered at targetGF
+            double sigma = Math.max(0.052, halfWidthGF * 0.88);
             double invTwoVar = 1.0 / (2.0 * sigma * sigma);
             double targetSum = 0.0;
             for (int k = 0; k < outDim; k++) {
@@ -3922,7 +4046,7 @@ public class NeuroVortex extends AdvancedRobot {
                 dLogits[k] = clamp((probs[k] - tgt) * sampleWeight, -1.5, 1.5);
             }
 
-            // Accumulate Layer 3 -> Layer 2
+            // Backprop Output Layer (w3) -> a2
             Arrays.fill(dA2, 0.0);
             for (int k = 0; k < outDim; k++) {
                 double g = dLogits[k];
@@ -3935,79 +4059,101 @@ public class NeuroVortex extends AdvancedRobot {
                 }
             }
 
-            // Accumulate Layer 2 -> Layer 1 (including residual skip)
-            Arrays.fill(dA1, 0.0);
+            // Backprop SwiGLU Gated Residual Block -> n1
+            Arrays.fill(dN1, 0.0);
             for (int i = 0; i < h2Dim; i++) {
-                dA1[i] += 0.35 * dA2[i];
-                double dz2 = clamp(dA2[i] * ((z2[i] > 0.0) ? 1.0 : 0.1), -1.5, 1.5);
-                gb2[i] += dz2;
-                double[] row = w2[i];
-                double[] grow = gw2[i];
+                double da = dA2[i];
+                dN1[i] += 0.35 * da;
+                double dZv = clamp(da * siluG[i], -1.5, 1.5);
+                double sig = sg[i];
+                double dSilu = sig * (1.0 + zg[i] * (1.0 - sig));
+                double dZg = clamp(da * zv[i] * dSilu, -1.5, 1.5);
+                gbv[i] += dZv;
+                gbg[i] += dZg;
+                double[] rv = wv[i], grv = gwv[i];
+                double[] rg = wg[i], grg = gwg[i];
                 for (int j = 0; j < h1Dim; j++) {
-                    dA1[j] += row[j] * dz2;
-                    grow[j] += dz2 * a1[j];
+                    double nv = n1[j];
+                    dN1[j] += rv[j] * dZv + rg[j] * dZg;
+                    grv[j] += dZv * nv;
+                    grg[j] += dZg * nv;
                 }
             }
 
-            // Accumulate Layer 1 -> Input
+            // Exact Analytic Backprop through RMSNorm1 -> a1
+            double invRms = lastInvRms;
+            double dot = 0.0;
             for (int i = 0; i < h1Dim; i++) {
-                double dz1 = clamp(dA1[i] * ((z1[i] > 0.0) ? 1.0 : 0.1), -1.5, 1.5);
+                double dn = dN1[i];
+                gRmsG1[i] += dn * (a1[i] * invRms);
+                dot += (dn * rmsG1[i]) * a1[i];
+            }
+            double meanDot = dot / h1Dim;
+            double invRms2 = invRms * invRms;
+            for (int i = 0; i < h1Dim; i++) {
+                double gi = dN1[i] * rmsG1[i];
+                dA1[i] = invRms * (gi - a1[i] * invRms2 * meanDot);
+            }
+
+            // Backprop Layer 1 (SiLU) -> xNorm
+            for (int i = 0; i < h1Dim; i++) {
+                double sig = s1[i];
+                double dSilu = sig * (1.0 + z1[i] * (1.0 - sig));
+                double dz1 = clamp(dA1[i] * dSilu, -1.5, 1.5);
                 gb1[i] += dz1;
                 double[] grow = gw1[i];
                 for (int j = 0; j < inDim; j++) {
-                    grow[j] += dz1 * x[j];
+                    grow[j] += dz1 * xNorm[j];
                 }
             }
 
             return crossEntropy;
         }
 
-        private void applyAdamStep(double scale) {
+        private void applyAdamWStep(double scale) {
             adamStep++;
             b1Pow *= beta1;
             b2Pow *= beta2;
-            double lrT = learningRate * Math.sqrt(1.0 - b2Pow) / Math.max(1e-8, 1.0 - b1Pow);
+            double warmup = Math.min(1.0, adamStep / 8.0);
+            double lrT = learningRate * warmup * Math.sqrt(1.0 - b2Pow) / Math.max(1e-8, 1.0 - b1Pow);
             double oneMinusB1 = 1.0 - beta1;
             double oneMinusB2 = 1.0 - beta2;
             final double eps = 1e-6;
 
-            for (int k = 0; k < outDim; k++) {
-                double g = gb3[k] * scale;
-                mb3[k] = beta1 * mb3[k] + oneMinusB1 * g;
-                vb3[k] = beta2 * vb3[k] + oneMinusB2 * g * g;
-                b3[k] -= lrT * mb3[k] / (Math.sqrt(vb3[k]) + eps);
-                double[] row = w3[k], mrow = mw3[k], vrow = vw3[k], grow = gw3[k];
-                for (int j = 0; j < h2Dim; j++) {
-                    double grad = grow[j] * scale + l2Decay * row[j];
-                    mrow[j] = beta1 * mrow[j] + oneMinusB1 * grad;
-                    vrow[j] = beta2 * vrow[j] + oneMinusB2 * grad * grad;
-                    row[j] -= lrT * mrow[j] / (Math.sqrt(vrow[j]) + eps);
-                }
-            }
-            for (int i = 0; i < h2Dim; i++) {
-                double g = gb2[i] * scale;
-                mb2[i] = beta1 * mb2[i] + oneMinusB1 * g;
-                vb2[i] = beta2 * vb2[i] + oneMinusB2 * g * g;
-                b2[i] -= lrT * mb2[i] / (Math.sqrt(vb2[i]) + eps);
-                double[] row = w2[i], mrow = mw2[i], vrow = vw2[i], grow = gw2[i];
-                for (int j = 0; j < h1Dim; j++) {
-                    double grad = grow[j] * scale + l2Decay * row[j];
-                    mrow[j] = beta1 * mrow[j] + oneMinusB1 * grad;
-                    vrow[j] = beta2 * vrow[j] + oneMinusB2 * grad * grad;
-                    row[j] -= lrT * mrow[j] / (Math.sqrt(vrow[j]) + eps);
-                }
-            }
+            updateMatrixAdamW(w3, mw3, vw3, gw3, b3, mb3, vb3, gb3, outDim, h2Dim, scale, lrT, oneMinusB1, oneMinusB2, eps);
+            updateMatrixAdamW(wg, mwg, vwg, gwg, bg, mbg, vbg, gbg, h2Dim, h1Dim, scale, lrT, oneMinusB1, oneMinusB2, eps);
+            updateMatrixAdamW(wv, mwv, vwv, gwv, bv, mbv, vbv, gbv, h2Dim, h1Dim, scale, lrT, oneMinusB1, oneMinusB2, eps);
+            updateMatrixAdamW(w1, mw1, vw1, gw1, b1, mb1, vb1, gb1, h1Dim, inDim, scale, lrT, oneMinusB1, oneMinusB2, eps);
+
+            // RMSNorm gamma update (no weight decay on norm gains)
             for (int i = 0; i < h1Dim; i++) {
-                double g = gb1[i] * scale;
-                mb1[i] = beta1 * mb1[i] + oneMinusB1 * g;
-                vb1[i] = beta2 * vb1[i] + oneMinusB2 * g * g;
-                b1[i] -= lrT * mb1[i] / (Math.sqrt(vb1[i]) + eps);
-                double[] row = w1[i], mrow = mw1[i], vrow = vw1[i], grow = gw1[i];
-                for (int j = 0; j < inDim; j++) {
-                    double grad = grow[j] * scale + l2Decay * row[j];
+                double g = gRmsG1[i] * scale;
+                mRmsG1[i] = beta1 * mRmsG1[i] + oneMinusB1 * g;
+                vRmsG1[i] = beta2 * vRmsG1[i] + oneMinusB2 * g * g;
+                rmsG1[i] = clamp(rmsG1[i] - lrT * mRmsG1[i] / (Math.sqrt(vRmsG1[i]) + eps), 0.25, 3.0);
+            }
+        }
+
+        private void updateMatrixAdamW(
+                double[][] w, double[][] m, double[][] v, double[][] gMat,
+                double[] b, double[] mb, double[] vb, double[] gb,
+                int rows, int cols, double scale, double lrT,
+                double oneMinusB1, double oneMinusB2, double eps
+        ) {
+            double wdStep = lrT * weightDecay;
+            for (int i = 0; i < rows; i++) {
+                double gBias = gb[i] * scale;
+                mb[i] = beta1 * mb[i] + oneMinusB1 * gBias;
+                vb[i] = beta2 * vb[i] + oneMinusB2 * gBias * gBias;
+                b[i] -= lrT * mb[i] / (Math.sqrt(vb[i]) + eps);
+
+                double[] row = w[i], mrow = m[i], vrow = v[i], grow = gMat[i];
+                for (int j = 0; j < cols; j++) {
+                    double grad = grow[j] * scale;
                     mrow[j] = beta1 * mrow[j] + oneMinusB1 * grad;
                     vrow[j] = beta2 * vrow[j] + oneMinusB2 * grad * grad;
-                    row[j] -= lrT * mrow[j] / (Math.sqrt(vrow[j]) + eps);
+                    // Decoupled AdamW weight decay (Loshchilov & Hutter)
+                    row[j] -= lrT * (mrow[j] / (Math.sqrt(vrow[j]) + eps)) + wdStep * row[j];
                 }
             }
         }
@@ -6355,12 +6501,14 @@ public class NeuroVortex extends AdvancedRobot {
                     aimer.lastWinProb * 100.0,
                     aimer.isShadowing ? "ON" : "off",
                     skippedTurns);
-            String l4 = String.format("NN Main:%d  AS:%d  Surf:%d (L:%.2f)",
+            String l4 = String.format("SwiGLU M:%d AS:%d S:%d (L:%.2f)",
                     aimer.mainNN.trainSteps,
                     aimer.antiSurfNN.trainSteps,
                     mover.dangerEstimator.surfNN.trainSteps,
                     mover.dangerEstimator.surfNN.emaLoss);
-            String l5 = String.format("SurfTop: %s", mover.dangerEstimator.topEstimatorSummary());
+            String l5 = String.format("MoE:%.0f%%AS  Surf:%s",
+                    aimer.moeAntiWeight * 100.0,
+                    mover.dangerEstimator.topEstimatorSummary());
             g.drawString(l2, x + 8, y + h - 30);
             g.setColor(new Color(160, 225, 255));
             g.drawString(l3, x + 8, y + h - 46);
@@ -8292,6 +8440,8 @@ public class NeuroVortex extends AdvancedRobot {
 
         static final class DuelAimWave extends DuelWaveWithFeatures {
             final DuelBullet bullet;
+            double mainPredGF = Double.NaN;
+            double antiPredGF = Double.NaN;
             DuelAimWave(DuelField field, DuelWaves<?> waves, List<DuelBotState> myHist,
                         List<DuelBotState> enHist, double power, boolean hasBullet, double gunHeading) {
                 super(field, waves, myHist, enHist, power, hasBullet);
@@ -10097,15 +10247,16 @@ public class NeuroVortex extends AdvancedRobot {
                 }
                 double[] ws = knn.getWeights(nbrs);
 
-                // Neuro-Symbolic modulation: blend online ResidualMLP probability gently into Sweep-Line interval weights!
-                if (mlp != null && mlp.trainSteps >= 14) {
+                // Entropy-Calibrated Neural-Retrieval Cross-Attention: scale SwiGLU-RMSNorm modulation by live confidence!
+                if (mlp != null && mlp.trainSteps >= 12) {
                     double[] nnP = mlp.predict(w.nnFeats);
+                    double alpha = 0.08 + 0.20 * mlp.lastConfidence;
                     double maxP = 1e-6;
                     for (double v : nnP) if (v > maxP) maxP = v;
                     for (int i = 0; i < nbrs.size(); i++) {
                         double mid = nbrs.get(i).value.middle();
                         double nnNorm = nnP[gfToBin(mid)] / maxP;
-                        ws[i] *= (0.90 + 0.20 * nnNorm);
+                        ws[i] *= ((1.0 - alpha) + 2.0 * alpha * nnNorm);
                     }
                 }
 
@@ -10231,6 +10382,14 @@ public class NeuroVortex extends AdvancedRobot {
             double lastWinProb = 0.5;
             double lastAimBearing = 0.0;
 
+            // Online Hedge / Mixture-of-Experts (MoE) Bandit for Main+SwiGLU vs AntiSurf+SwiGLU
+            double moeMainEma = 0.15;
+            double moeAntiEma = 0.15;
+            double moeAntiWeight = 0.5;
+            int moeRealObs = 0;
+            double lastMainPredGF = Double.NaN;
+            double lastAntiPredGF = Double.NaN;
+
             DuelAimer(DuelStrategy strategy, DuelMover mover, DuelField field) {
                 this.strategy = strategy;
                 this.gs = strategy.gs;
@@ -10288,6 +10447,23 @@ public class NeuroVortex extends AdvancedRobot {
 
                 for (DuelAimWave w : aimWaves.update(gs.enemyState)) {
                     if (gs.enemyIsAlive) {
+                        // Online Hedge / MoE Bandit reward update on real bullet waves BEFORE training models on w!
+                        if (w.hasBullet && !Double.isNaN(w.mainPredGF) && !Double.isNaN(w.antiPredGF)) {
+                            DuelRange gfr = w.hitGFRange();
+                            double mid = gfr.middle();
+                            double hw = Math.max(0.04, 0.5 * (gfr.end - gfr.start));
+                            double dm = (w.mainPredGF - mid) / hw;
+                            double da = (w.antiPredGF - mid) / hw;
+                            double rMain = (w.mainPredGF >= gfr.start && w.mainPredGF <= gfr.end)
+                                    ? 1.0 : Math.exp(-0.5 * dm * dm) * 0.45;
+                            double rAnti = (w.antiPredGF >= gfr.start && w.antiPredGF <= gfr.end)
+                                    ? 1.0 : Math.exp(-0.5 * da * da) * 0.45;
+                            moeMainEma = 0.91 * moeMainEma + 0.09 * rMain;
+                            moeAntiEma = 0.91 * moeAntiEma + 0.09 * rAnti;
+                            moeRealObs++;
+                            double priorBias = gs.myHitRate.hitRateInBounds(0.0, 0.12) ? 0.35 : -0.35;
+                            moeAntiWeight = 1.0 / (1.0 + Math.exp(-(8.5 * (moeAntiEma - moeMainEma) + priorBias)));
+                        }
                         mainModel.train(w, true);
                         antiSurferModel.train(w, w.hasBullet || w.virtuality <= 1.0);
                         if (!w.didHit && (w.hasBullet || (w.virtuality == 0.0 && w.didCollide))) {
@@ -10321,8 +10497,13 @@ public class NeuroVortex extends AdvancedRobot {
                 }
 
                 if (hasFired && bulletPower > 0.099999 && gs.myHistory.size() >= 2 && gs.enemyHistory.size() >= 2) {
-                    aimWaves.add(new DuelAimWave(field, aimWaves, gs.myHistory, gs.enemyHistory,
-                            bulletPower, doFire, bot.getGunHeadingRadians()));
+                    DuelAimWave aw = new DuelAimWave(field, aimWaves, gs.myHistory, gs.enemyHistory,
+                            bulletPower, doFire, bot.getGunHeadingRadians());
+                    if (doFire) {
+                        aw.mainPredGF = lastMainPredGF;
+                        aw.antiPredGF = lastAntiPredGF;
+                    }
+                    aimWaves.add(aw);
                 }
                 bulletPower = curP;
                 lastBulletPower = Math.max(0.0, curP);
@@ -10351,8 +10532,16 @@ public class NeuroVortex extends AdvancedRobot {
                         pointGun(bot, w, gf);
                     } else {
                         List<Double> gfs = new ArrayList<>();
+                        DuelKnnAimModel secModel = (firingModel == mainModel) ? antiSurferModel : mainModel;
+                        double secGF = Double.NaN;
                         if (gs.enemyIsAlive) {
                             gfs = firingModel.getAimGFs(w, ANGLES_TO_SCORE);
+                            if (secModel.hasData()) {
+                                secGF = secModel.getAimGFFast(w);
+                                gfs.add(secGF);
+                            }
+                            lastMainPredGF = (firingModel == mainModel) ? gfs.get(0) : secGF;
+                            lastAntiPredGF = (firingModel == antiSurferModel) ? gfs.get(0) : secGF;
                         } else {
                             gfs.add(0.0);
                             for (int i = 0; i < ANGLES_TO_SCORE - 1; i++) gfs.add(2.0 * Math.random() - 1.0);
@@ -10369,9 +10558,19 @@ public class NeuroVortex extends AdvancedRobot {
                                 (Math.max(0.001, gs.enemyHitRate.getHitRate()) / Math.max(0.001, gs.myHitRate.getHitRate()))
                                         * (Math.max(0.1, gs.lastEnemyBulletPower) / Math.max(0.1, bulletPower)), 0.25);
 
+                        double priW = (firingModel == antiSurferModel) ? moeAntiWeight : (1.0 - moeAntiWeight);
+                        double secW = 1.0 - priW;
+                        boolean useMoEBlend = gs.enemyIsAlive && moeRealObs >= 8 && secModel.hasData();
                         for (int i = 0; i < gfs.size(); i++) {
                             double gf = gfs.get(i);
-                            double aimSc = gs.enemyIsAlive ? firingModel.scoreAimGF(gf) : (i == 0 ? 0.301 : 0.3);
+                            double aimSc;
+                            if (!gs.enemyIsAlive) {
+                                aimSc = (i == 0 ? 0.301 : 0.3);
+                            } else if (useMoEBlend) {
+                                aimSc = priW * firingModel.scoreAimGF(gf) + secW * secModel.scoreAimGF(gf);
+                            } else {
+                                aimSc = firingModel.scoreAimGF(gf);
+                            }
                             double sc = aimSc / Math.max(1e-12, Math.pow(dangers.get(i), shExp));
                             double gt = Utils.normalRelativeAngle(w.getBearing(gf) - bot.getGunHeadingRadians());
                             if (gt > minGT && gt < maxGT) sc *= 1.1;
@@ -10385,7 +10584,11 @@ public class NeuroVortex extends AdvancedRobot {
                         isShadowing = Math.abs(chosenGF - gfs.get(0)) > 0.01;
                     }
                 } else {
-                    firingModel = gs.myHitRate.hitRateInBounds(0.0, 0.12) ? antiSurferModel : mainModel;
+                    if (moeRealObs >= 8) {
+                        firingModel = (moeAntiWeight >= 0.50) ? antiSurferModel : mainModel;
+                    } else {
+                        firingModel = gs.myHitRate.hitRateInBounds(0.0, 0.12) ? antiSurferModel : mainModel;
+                    }
                 }
             }
 
