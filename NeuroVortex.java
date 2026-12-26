@@ -6390,6 +6390,7 @@ public class NeuroVortex extends AdvancedRobot {
                 if (!hasWon) {
                     hasWon = true;
                     gs.onRoundEnd(true);
+                    mover.onRoundEnd(true);
                 }
             }
             if (lastScanEvent.getTime() == bot.getTime()) {
@@ -6464,6 +6465,7 @@ public class NeuroVortex extends AdvancedRobot {
             hasDied = true;
             if (!hasWon) {
                 gs.onRoundEnd(false);
+                mover.onRoundEnd(false);
             }
         }
 
@@ -11702,6 +11704,12 @@ public class NeuroVortex extends AdvancedRobot {
             boolean stealthFireNow = false;
             boolean stealthDisabled = false;
             boolean stealthBackingOff = false;
+            boolean stealthUsedThisRound = false;
+            boolean hadLongSurferRound = false;
+            int roundStartMyShots = 0;
+            int roundStartMyHits = 0;
+            int roundStartEnShots = 0;
+            int roundStartEnHits = 0;
             int stealthWallId = -1;
             int stealthSlideDir = 1;
             int stealthStallTicks = 0;
@@ -11711,6 +11719,8 @@ public class NeuroVortex extends AdvancedRobot {
             double stealthObliqueAngle = 0.52;
             int stealthShots = 0;
             int stealthHits = 0;
+            int stealthRoundsWon = 0;
+            int stealthRoundsLost = 0;
 
             DuelMover(DuelStrategy strategy, DuelField field, DuelPaths paths) {
                 this.strategy = strategy;
@@ -11728,6 +11738,11 @@ public class NeuroVortex extends AdvancedRobot {
                 stealthActive = false;
                 stealthFireNow = false;
                 stealthBackingOff = false;
+                stealthUsedThisRound = false;
+                roundStartMyShots = gs.myHitRate.shotsPassed;
+                roundStartMyHits = gs.myHitRate.hits;
+                roundStartEnShots = gs.enemyHitRate.shotsPassed;
+                roundStartEnHits = gs.enemyHitRate.hits;
                 stealthWallId = -1;
                 stealthSlideDir = (Math.random() < 0.5) ? 1 : -1;
                 stealthStallTicks = 0;
@@ -11735,6 +11750,40 @@ public class NeuroVortex extends AdvancedRobot {
                 stealthExtraSurf = 0;
                 stealthWallTarget = 24.0 + Math.random() * 20.0;
                 stealthObliqueAngle = 0.44 + Math.random() * 0.24;
+            }
+
+            void onRoundEnd(boolean won) {
+                // Single-round long-surfer physics invariant: a non-stealth round needing >=70 shots at <14.5% HR
+                // proves a true Wave Surfer (works even if DuelShielder ran in R0, and NEVER fires on LauLectrik/sample bots!).
+                int rMySh = (gs.myHitRate.shotsPassed >= roundStartMyShots)
+                        ? (gs.myHitRate.shotsPassed - roundStartMyShots) : gs.myHitRate.shotsPassed;
+                int rMyHt = (gs.myHitRate.hits >= roundStartMyHits)
+                        ? (gs.myHitRate.hits - roundStartMyHits) : gs.myHitRate.hits;
+                int rEnSh = (gs.enemyHitRate.shotsPassed >= roundStartEnShots)
+                        ? (gs.enemyHitRate.shotsPassed - roundStartEnShots) : gs.enemyHitRate.shotsPassed;
+                int rEnHt = (gs.enemyHitRate.hits >= roundStartEnHits)
+                        ? (gs.enemyHitRate.hits - roundStartEnHits) : gs.enemyHitRate.hits;
+                if (!stealthUsedThisRound && !strategy.antiHOT && rMySh >= 70 && rEnSh >= 55) {
+                    double rMyHR = (double) rMyHt / Math.max(1, rMySh);
+                    double rEnHR = (double) rEnHt / Math.max(1, rEnSh);
+                    if (rMyHR < 0.145 && rEnHR >= 0.005 && rEnHR < 0.16) {
+                        hadLongSurferRound = true;
+                    }
+                }
+                // Universal win-rate profit guard: never keep stealth active if it loses rounds to heavy gunners/PM bots!
+                if (stealthUsedThisRound) {
+                    if (won) stealthRoundsWon++;
+                    else stealthRoundsLost++;
+                    int tot = stealthRoundsWon + stealthRoundsLost;
+                    if ((stealthRoundsLost >= 4 && stealthRoundsWon == 0)
+                            || (tot >= 5 && stealthRoundsLost > stealthRoundsWon)
+                            || (tot >= 8 && ((double) stealthRoundsWon / tot) < 0.56)) {
+                        stealthDisabled = true;
+                        stealthLocked = false;
+                        stealthActive = false;
+                        stealthFireNow = false;
+                    }
+                }
             }
 
             void logStealthOutcome(boolean hit) {
@@ -11784,15 +11833,13 @@ public class NeuroVortex extends AdvancedRobot {
                         && gs.myState.distance(gs.enemyState) < 150.0);
                 if (trueRamNow) return false;
                 if (gs.myState.energy <= 3.50 || gs.enemyState.energy <= 0.1) return false;
-                // Latch stealth mode cleanly from Round 1 tick 0 ONLY against verified non-HOT hard <15.5% HR wave surfers!
+                // Latch stealth cleanly on Tick 0 after any verified single-round long wave-surfer duel!
                 if (!stealthLocked) {
-                    if (gs.roundNum < 1) return false;
-                    if (strategy.antiHOT) return false;
-                    if (gs.myHitRate.getShots() < 45 || gs.myHitRate.getHitRate() >= 0.155) return false;
-                    if (gs.enemyHitRate.getShots() < 25 || gs.enemyHitRate.getHitRate() < 0.005 || gs.enemyHitRate.getHitRate() >= 0.20) return false;
+                    if (!hadLongSurferRound || gs.roundNum < 1 || strategy.antiHOT) return false;
                     stealthLocked = true;
                 }
                 stealthActive = true;
+                stealthUsedThisRound = true;
 
                 DuelBotState ms = gs.myState;
                 DuelBotState es = gs.enemyState;
