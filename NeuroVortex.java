@@ -7743,6 +7743,13 @@ public class NeuroVortex extends AdvancedRobot {
         void onSkippedTurn(AdvancedRobot bot) {
             gs.updateWithoutScan(bot);
             skippedTurns++;
+            gs.roundSkippedTurns++;
+            gs.totalSkippedTurns++;
+            if (gs.roundSkippedTurns >= 6) {
+                gs.cpuGuardLevel = 2;
+            } else if (gs.roundSkippedTurns >= 2 || gs.totalSkippedTurns >= 6) {
+                gs.cpuGuardLevel = Math.max(gs.cpuGuardLevel, 1);
+            }
         }
 
         void onDeath() {
@@ -7839,6 +7846,8 @@ public class NeuroVortex extends AdvancedRobot {
             private final boolean sqrEuclid;
             private Node root;
             private int size = 0;
+            private int evictions = 0;
+            private int nodeCount = 1;
 
             private final Node[] ringLeaf;
             private final int[] ringIdx;
@@ -7920,13 +7929,23 @@ public class NeuroVortex extends AdvancedRobot {
                             }
                             oldLeaf.pts[last] = null;
                             oldLeaf.vals[last] = null;
+                            oldLeaf.slots[last] = -1;
                             oldLeaf.count--;
                             size--;
+                            evictions++;
                         }
+                        ringLeaf[slot] = null;
+                        ringIdx[slot] = -1;
                     }
                     ringHead = (ringHead + 1) % maxSize;
                 }
+                insertNew(point, value, slot);
+                if (maxSize > 0 && evictions >= maxSize) {
+                    rebuild();
+                }
+            }
 
+            private void insertNew(double[] point, Object value, int slot) {
                 Node cur = root;
                 while (!cur.isLeaf) {
                     cur.expandBounds(point);
@@ -7955,7 +7974,33 @@ public class NeuroVortex extends AdvancedRobot {
                 size++;
             }
 
-            private void insertIntoLeaf(Node leaf, double[] point, T value, int slot) {
+            private void rebuild() {
+                double[][] allPts = new double[size][];
+                Object[] allVals = new Object[size];
+                int[] allSlots = new int[size];
+                int n = 0;
+                for (int s = 0; s < maxSize; s++) {
+                    Node lf = ringLeaf[s];
+                    int idx = ringIdx[s];
+                    if (lf != null && idx >= 0 && idx < lf.count && lf.slots[idx] == s && n < allPts.length) {
+                        allPts[n] = lf.pts[idx];
+                        allVals[n] = lf.vals[idx];
+                        allSlots[n] = s;
+                        n++;
+                    }
+                    ringLeaf[s] = null;
+                    ringIdx[s] = -1;
+                }
+                root = new Node(dim, BUCKET_SIZE);
+                nodeCount = 1;
+                evictions = 0;
+                size = 0;
+                for (int i = 0; i < n; i++) {
+                    insertNew(allPts[i], allVals[i], allSlots[i]);
+                }
+            }
+
+            private void insertIntoLeaf(Node leaf, double[] point, Object value, int slot) {
                 int idx = leaf.count++;
                 leaf.pts[idx] = point;
                 leaf.vals[idx] = value;
@@ -8023,6 +8068,7 @@ public class NeuroVortex extends AdvancedRobot {
                 leaf.vals = null;
                 leaf.slots = null;
                 leaf.count = 0;
+                nodeCount += 2;
                 return true;
             }
 
@@ -8177,6 +8223,8 @@ public class NeuroVortex extends AdvancedRobot {
             private final int maxSize;
             private Node root;
             private int size = 0;
+            private int evictions = 0;
+            private int nodeCount = 1;
             private final Node[] ringLeaf;
             private final int[] ringIdx;
             private int ringHead = 0;
@@ -8239,12 +8287,23 @@ public class NeuroVortex extends AdvancedRobot {
                             }
                             ol.pts[last] = null;
                             ol.vals[last] = null;
+                            ol.slots[last] = -1;
                             ol.count--;
                             size--;
+                            evictions++;
                         }
+                        ringLeaf[slot] = null;
+                        ringIdx[slot] = -1;
                     }
                     ringHead = (ringHead + 1) % maxSize;
                 }
+                insertNew(point, value, slot);
+                if (maxSize > 0 && evictions >= maxSize) {
+                    rebuild();
+                }
+            }
+
+            private void insertNew(double[] point, Object value, int slot) {
                 Node cur = root;
                 while (!cur.isLeaf) {
                     cur.expandBounds(point);
@@ -8269,7 +8328,33 @@ public class NeuroVortex extends AdvancedRobot {
                 size++;
             }
 
-            private void insert(Node leaf, double[] p, T v, int slot) {
+            private void rebuild() {
+                double[][] allPts = new double[size][];
+                Object[] allVals = new Object[size];
+                int[] allSlots = new int[size];
+                int n = 0;
+                for (int s = 0; s < maxSize; s++) {
+                    Node lf = ringLeaf[s];
+                    int idx = ringIdx[s];
+                    if (lf != null && idx >= 0 && idx < lf.count && lf.slots[idx] == s && n < allPts.length) {
+                        allPts[n] = lf.pts[idx];
+                        allVals[n] = lf.vals[idx];
+                        allSlots[n] = s;
+                        n++;
+                    }
+                    ringLeaf[s] = null;
+                    ringIdx[s] = -1;
+                }
+                root = new Node(dim, BUCKET_SIZE);
+                nodeCount = 1;
+                evictions = 0;
+                size = 0;
+                for (int i = 0; i < n; i++) {
+                    insertNew(allPts[i], allVals[i], allSlots[i]);
+                }
+            }
+
+            private void insert(Node leaf, double[] p, Object v, int slot) {
                 int idx = leaf.count++;
                 leaf.pts[idx] = p;
                 leaf.vals[idx] = v;
@@ -8317,6 +8402,7 @@ public class NeuroVortex extends AdvancedRobot {
                 leaf.left = l;
                 leaf.right = r;
                 leaf.pts = null; leaf.vals = null; leaf.slots = null; leaf.count = 0;
+                nodeCount += 2;
                 return true;
             }
 
@@ -9021,6 +9107,9 @@ public class NeuroVortex extends AdvancedRobot {
             DuelBotState enemyState;
             List<DuelBotState> myHistory;
             List<DuelBotState> enemyHistory;
+            int roundSkippedTurns = 0;
+            int totalSkippedTurns = 0;
+            int cpuGuardLevel = 0;
             List<DuelBotState> myFuture;
             List<DuelBotState> enemyFuture;
 
@@ -9049,6 +9138,8 @@ public class NeuroVortex extends AdvancedRobot {
                 enemyState = null;
                 myHistory = new ArrayList<>();
                 enemyHistory = new ArrayList<>();
+                roundSkippedTurns = 0;
+                cpuGuardLevel = (totalSkippedTurns >= 8) ? 1 : 0;
                 myFuture = new ArrayList<>();
                 enemyFuture = new ArrayList<>();
                 lastCollideTime = -1;
@@ -10259,47 +10350,85 @@ public class NeuroVortex extends AdvancedRobot {
         }
 
         static final class DuelApmFlattener extends DuelDangerModel {
-            private static final int MAX_HIST = 30000;
+            private static final int MAX_HIST = 10000;
             private static final int MIN_AHEAD = 64;
+            private static final int BUCKETS = 256;
             final DuelGFBins bins;
-            private String history = "";
+            private final char[] ring = new char[MAX_HIST];
+            private final int[] headBucket = new int[BUCKETS];
+            private final int[] prevLink = new int[MAX_HIST];
+            private int count = 0;
             private long gameTime = 0;
 
             DuelApmFlattener(DuelGFBins bins) {
                 super("APMFlattener");
                 this.bins = bins;
+                Arrays.fill(headBucket, -1);
+            }
+
+            private static int bigramHash(char c0, char c1) {
+                return (((c0 & 0xFF) * 31) ^ (c1 & 0xFF)) & (BUCKETS - 1);
             }
 
             @Override
             void onTurn(DuelGameState gs) {
                 if (gs.myState == null || gs.enemyState == null) return;
                 gameTime = gs.gameTime;
-                history = DuelWaveWithFeatures.getPMSymbol(gs.enemyState, gs.myState) + history;
-                if (history.length() > MAX_HIST) history = history.substring(0, MAX_HIST);
+                char sym = DuelWaveWithFeatures.getPMSymbol(gs.enemyState, gs.myState);
+                int slot = count % MAX_HIST;
+                ring[slot] = sym;
+                if (count >= 1) {
+                    char prevSym = ring[(count - 1) % MAX_HIST];
+                    int h = bigramHash(sym, prevSym);
+                    prevLink[slot] = headBucket[h];
+                    headBucket[h] = count;
+                } else {
+                    prevLink[slot] = -1;
+                }
+                count++;
             }
 
             @Override
             double[] getDangers(DuelWaveWithFeatures w) {
                 double[] d = new double[bins.nBins];
-                if (history.length() <= MIN_AHEAD || w.pattern.isEmpty()) return d;
-                int maxMatches = Math.min(10, history.length() / 10);
+                int avail = Math.min(count, MAX_HIST);
+                int pLen = (w.pattern != null) ? w.pattern.length() : 0;
+                if (avail <= MIN_AHEAD + 2 || pLen < 2) return d;
+                int minAgo = MIN_AHEAD + (int) Math.max(0, gameTime - w.fireTime);
+                int oldestValid = count - avail + 1;
+                int maxCandIdx = count - 1 - minAgo;
+                if (maxCandIdx < oldestValid + 1) return d;
+
+                int maxMatchLen = Math.min(40, pLen);
+                char p0 = w.pattern.charAt(0);
+                char p1 = w.pattern.charAt(1);
+                int h = bigramHash(p0, p1);
                 int matches = 0;
-                int matchLen = Math.min(40, w.pattern.length());
-                while (matches < maxMatches && matchLen > 0) {
-                    String pat = w.pattern.substring(0, matchLen);
-                    int pos = MIN_AHEAD + (int) Math.max(0, gameTime - w.fireTime);
-                    while (matches < maxMatches && (pos = history.indexOf(pat, pos)) > 0) {
-                        double offset = 0.0;
-                        double distRem = w.distance;
-                        int idx = pos;
-                        do {
-                            offset += ((short) history.charAt(--idx)) / Math.max(1.0, w.distance);
-                        } while ((distRem -= w.speed) > 0.0 && idx > 0);
-                        matches++;
-                        pos++;
-                        d[bins.getBin(w.getGF(w.prevAbsoluteBearing + offset - w.absoluteBearing))] += (double) matchLen / matches;
+                int maxMatches = Math.min(10, avail / 10);
+                int scanned = 0;
+                for (int idx = headBucket[h]; idx >= oldestValid + 1 && scanned < 80 && matches < maxMatches; scanned++) {
+                    if (idx <= maxCandIdx) {
+                        int mLen = 0;
+                        int limit = Math.min(maxMatchLen, idx - oldestValid + 1);
+                        while (mLen < limit && ring[(idx - mLen) % MAX_HIST] == w.pattern.charAt(mLen)) {
+                            mLen++;
+                        }
+                        if (mLen >= 2) {
+                            double offset = 0.0;
+                            double distRem = w.distance;
+                            int fwd = idx;
+                            while (distRem > 0.0 && fwd + 1 < count) {
+                                fwd++;
+                                offset += ((short) ring[fwd % MAX_HIST]) / Math.max(1.0, w.distance);
+                                distRem -= w.speed;
+                            }
+                            matches++;
+                            d[bins.getBin(w.getGF(w.prevAbsoluteBearing + offset - w.absoluteBearing))] += (double) mLen / matches;
+                        }
                     }
-                    matchLen--;
+                    int nxt = prevLink[idx % MAX_HIST];
+                    if (nxt >= idx || nxt < oldestValid) break;
+                    idx = nxt;
                 }
                 return d;
             }
@@ -10412,7 +10541,7 @@ public class NeuroVortex extends AdvancedRobot {
                 estimators.add(new Estimator(new DuelNanoLinearModel(bins), 0.0, 0.07, 0.2, true));
                 estimators.add(new Estimator(new DuelCurrentGfModel(bins), 1.0, 1.0, 0.3, true));
 
-                // Diverse offline-tuned Manhattan KD-Tree Surfing models
+                // Diverse offline-tuned Manhattan KD-Tree Surfing models (full accuracy + rebuild keeps trees compact)
                 estimators.add(new Estimator(knnM("Simple",
                         new int[]{F_BFT, F_VEL, F_LATVEL, F_ADVDIR, F_MAEWALL_A},
                         new double[][]{{0.5}, {2}, {6}, {1}, {2}}, -2.0, 2.0, 50, 3000), 0.0, 1.0, 0.75, true));
@@ -10455,7 +10584,7 @@ public class NeuroVortex extends AdvancedRobot {
                 // Online Mini-Batch Adam ResidualMLP Neural Network Surfing Estimator!
                 estimators.add(new Estimator(new DuelNeuralDangerModel(bins, surfNN), 0.05, 1.0, 1.25, true));
 
-                // Real-Wave-Matched & Deep 17D Anti-AntiSurfer Flatteners (flatten our exact footprint in Top-10 AntiSurfer spaces!)
+                // Real-Wave-Matched & Deep 17D Anti-AntiSurfer Flatteners (right-sized for fast RoboRumble CPU & low heap!)
                 estimators.add(new Estimator(knnM("DeepAntiSurfFlattener",
                         new int[]{F_VIRTUALITY, F_BFT, F_ACCEL, F_VEL, F_VEL8, F_ADVDIR, F_DIRCHANGE, F_DECEL,
                                 F_DIST10, F_MIRROR, F_MAEWALL_A, F_MAEWALL_R, F_STICK_A, F_STICK_R, F_STICK_A2,
@@ -10467,7 +10596,7 @@ public class NeuroVortex extends AdvancedRobot {
                                 {0.0610, 0.1139, 1.0781}, {2.3476, 0.3259, 1.3857}, {1.3820, 0.3746, 1.3689},
                                 {0.3754, 0.7164, 0.5154}, {0.4717, 0.0613, 1.2691}, {0.8256, 0.0157, 0.3642},
                                 {2.1621, 0.1432, 1.1444}, {0.8559, 0.8645, 1.8590}},
-                        -0.8611, 5.0, 90, 16000), 0.06, 1.0, 4.0, false));
+                        -0.8611, 5.0, 88, 14000), 0.06, 1.0, 4.0, false));
                 estimators.add(new Estimator(knnM("RealFlattenerMed",
                         new int[]{F_BFT, F_ACCEL, F_VEL, F_VEL8, F_ADVDIR, F_DIRCHANGE, F_DECEL, F_DIST10, F_MAEWALL_A, F_MAEWALL_R, F_STICK_A, F_STICK_R},
                         new double[][]{{4.2}, {2.4}, {1.5}, {0.6}, {1.4}, {1.2}, {1.4}, {0.8}, {2.4}, {1.4}, {0.8}, {0.8}}, -0.65, 4.0, 50, 4500, 1.05), 0.05, 1.0, 3.2, false));
@@ -10475,24 +10604,24 @@ public class NeuroVortex extends AdvancedRobot {
                         new int[]{F_POWER, F_VIRTUALITY, F_BFT, F_ACCEL, F_VEL, F_ADVDIR, F_DIRCHANGE, F_DECEL,
                                 F_DIST20, F_MIRROR, F_MAEWALL_A, F_MAEWALL_R, F_STICK_A, F_STICK_R, F_SHOTS},
                         new double[][]{{0.8}, {0.9}, {3.8}, {4.5}, {1.5}, {1.1}, {0.8}, {0.7},
-                                {0.6}, {0.5}, {2.3}, {1.1}, {1.8}, {0.7}, {0.7}}, -0.65, 5.0, 75, 12000), 0.06, 1.0, 2.6, false));
+                                {0.6}, {0.5}, {2.3}, {1.1}, {1.8}, {0.7}, {0.7}}, -0.65, 5.0, 72, 10000), 0.06, 1.0, 2.6, false));
 
-                // 5 Diverse Flattener KD-Tree models (including FastFlattener) + Symbolic APM Flattener
+                // 5 Diverse Flattener KD-Tree models (including FastFlattener) + Zero-Allocation Symbolic APM Flattener
                 estimators.add(new Estimator(knnM("FastFlattener",
                         new int[]{F_VIRTUALITY, F_BFT, F_ACCEL, F_VEL, F_ADVDIR, F_DIRCHANGE, F_MAEWALL_A, F_MAEWALL_R},
                         new double[][]{{2.2}, {3.8}, {1.6}, {2.4}, {2.4}, {1.1}, {2.4}, {1.2}}, -0.45, 4.0, 24, 350), 0.04, 1.0, 2.2, false));
                 estimators.add(new Estimator(knnM("Flattener1",
                         new int[]{F_VIRTUALITY, F_BFT, F_ACCEL, F_VEL, F_MAEWALL_A, F_SHOTS},
-                        new double[][]{{2.8498}, {3.2063}, {2.8554}, {4.0240}, {6.0501}, {3.9666}}, -0.0956, 5.0, 50, 5000), 0.09, 1.0, 2.0, false));
+                        new double[][]{{2.8498}, {3.2063}, {2.8554}, {4.0240}, {6.0501}, {3.9666}}, -0.0956, 5.0, 50, 4500), 0.09, 1.0, 2.0, false));
                 estimators.add(new Estimator(knnM("Flattener2",
                         new int[]{F_VIRTUALITY, F_BFT, F_ACCEL, F_VEL, F_ADVDIR, F_MAEWALL_A, F_MAEWALL_R, F_STICK_A, F_SHOTS},
-                        new double[][]{{2.7282}, {2.8465}, {1.3839}, {5.0453}, {3.4051}, {2.1750}, {1.2043}, {1.7921}, {5.7242}}, -0.1651, 5.0, 50, 5000), 0.09, 1.0, 2.0, false));
+                        new double[][]{{2.7282}, {2.8465}, {1.3839}, {5.0453}, {3.4051}, {2.1750}, {1.2043}, {1.7921}, {5.7242}}, -0.1651, 5.0, 50, 4500), 0.09, 1.0, 2.0, false));
                 estimators.add(new Estimator(knnM("Flattener3",
                         new int[]{F_VIRTUALITY, F_BFT, F_ACCEL, F_VEL, F_ADVDIR, F_DIRCHANGE, F_MAEWALL_A, F_MAEWALL_R, F_STICK_A, F_STICK_R, F_SHOTS},
-                        new double[][]{{2.1865}, {4.9589}, {0.8323}, {1.0450}, {2.2741}, {0.6626}, {0.7798}, {0.7008}, {1.3206}, {1.2121}, {2.0052}}, -0.6058, 5.0, 50, 5000), 0.02, 1.0, 2.5, false));
+                        new double[][]{{2.1865}, {4.9589}, {0.8323}, {1.0450}, {2.2741}, {0.6626}, {0.7798}, {0.7008}, {1.3206}, {1.2121}, {2.0052}}, -0.6058, 5.0, 50, 4500), 0.02, 1.0, 2.5, false));
                 estimators.add(new Estimator(knnM("Flattener4",
                         new int[]{F_VIRTUALITY, F_BFT, F_ACCEL, F_VEL, F_ADVDIR, F_DIRCHANGE, F_MAEWALL_A, F_MAEWALL_R, F_SHOTS},
-                        new double[][]{{2.1167}, {2.3384}, {0.5146}, {1.5453}, {2.2296}, {1.0241}, {2.3923}, {1.1432}, {4.4724}}, -0.5052, 5.0, 50, 5000), 0.02, 1.0, 3.0, false));
+                        new double[][]{{2.1167}, {2.3384}, {0.5146}, {1.5453}, {2.2296}, {1.0241}, {2.3923}, {1.1432}, {4.4724}}, -0.5052, 5.0, 50, 4500), 0.02, 1.0, 3.0, false));
                 estimators.add(new Estimator(new DuelApmFlattener(bins), 0.06, 1.0, 0.5, false));
 
                 antiRamMul.put("Circular", 1.0);
@@ -10540,11 +10669,14 @@ public class NeuroVortex extends AdvancedRobot {
             }
 
             void onSeeBullet(DuelMoveWave w) {
+                int guard = strategy.gs.cpuGuardLevel;
                 for (Estimator e : estimators) {
+                    if (guard >= 2 && !activeEstimators.contains(e)) continue;
                     e.updateWeightingStats(w);
                 }
                 for (Estimator e : estimators) {
                     if (e.isHitModel) {
+                        if (guard >= 2 && !activeEstimators.contains(e)) continue;
                         e.model.train(w);
                         for (Map.Entry<DuelMoveWave, DangerTracker> ent : trackers.entrySet()) {
                             if (ent.getKey() != w && !ent.getKey().isVirtual) {
@@ -10556,6 +10688,9 @@ public class NeuroVortex extends AdvancedRobot {
             }
 
             void onVisit(DuelMoveWave w) {
+                int guard = strategy.gs.cpuGuardLevel;
+                if (guard >= 2 && (strategy.gs.gameTime & 3L) != 0L) return;
+                if (guard == 1 && (strategy.gs.gameTime & 1L) != 0L) return;
                 for (Estimator e : estimators) {
                     if (!e.isHitModel) {
                         e.model.train(w);
@@ -10650,6 +10785,17 @@ public class NeuroVortex extends AdvancedRobot {
                     boolean in = activeEstimators.contains(e);
                     if (act && !in) { activeEstimators.add(e); changed = true; }
                     else if (!act && in) { activeEstimators.remove(e); changed = true; }
+                }
+                int guard = strategy.gs.cpuGuardLevel;
+                if (guard >= 1) {
+                    int maxAct = (guard >= 2) ? 2 : 4;
+                    if (activeEstimators.size() > maxAct) {
+                        activeEstimators.sort((a, b) -> Double.compare(b.weight * b.multiplier, a.weight * a.multiplier));
+                        while (activeEstimators.size() > maxAct) {
+                            activeEstimators.remove(activeEstimators.size() - 1);
+                            changed = true;
+                        }
+                    }
                 }
                 setWeights(activeEstimators);
                 if (changed) {
@@ -11324,7 +11470,8 @@ public class NeuroVortex extends AdvancedRobot {
                 }
 
                 private void addChildren() {
-                    if (depth == 3) return;
+                    int maxDepth = (gs.cpuGuardLevel >= 2) ? 1 : ((gs.cpuGuardLevel == 1) ? 2 : 3);
+                    if (depth >= maxDepth) return;
                     DuelMoveWave nextW = s.getSurfWave();
                     if (nextW == null && depth > 0) return;
                     if (depth == 2) {
@@ -12202,7 +12349,7 @@ public class NeuroVortex extends AdvancedRobot {
                                 {1.0039, 0.0585, 1.7278}, {1.9669, 0.3157, 1.6041}, {0.5608, 0.0414, 0.5860},
                                 {1.4668, 0.1155, 0.2835}, {0.0646, 0.3137, 0.0688}, {0.0837, 0.0183, 1.0184},
                                 {0.2553, 0.1974, 1.1975}, {0.6133, 0.0291, 0.4828}},
-                        -0.6551, 5.0, 200, 50000), mainNN);
+                        -0.6551, 5.0, 180, 30000), mainNN);
 
                 this.antiSurferModel = new DuelKnnAimModel("AntiSurf+NN", new DuelWaveKNN<>(
                         new int[]{F_VIRTUALITY, F_BFT, F_ACCEL, F_VEL, F_VEL8, F_ADVDIR, F_DIRCHANGE, F_DECEL,
@@ -12215,9 +12362,9 @@ public class NeuroVortex extends AdvancedRobot {
                                 {0.0610, 0.1139, 1.0781}, {2.3476, 0.3259, 1.3857}, {1.3820, 0.3746, 1.3689},
                                 {0.3754, 0.7164, 0.5154}, {0.4717, 0.0613, 1.2691}, {0.8256, 0.0157, 0.3642},
                                 {2.1621, 0.1432, 1.1444}, {0.8559, 0.8645, 1.8590}},
-                        -0.8611, 5.0, 100, 50000), antiSurfNN);
+                        -0.8611, 5.0, 100, 30000), antiSurfNN);
 
-                // Full-Capacity 21D Surfer-State Anti-Surfer Expert (adds F_CURGF, F_POWER, F_TURN_RATE, F_DIST5, F_ACTIVE_WAVES, F_LAST_HIT_GF!)
+                // Full-Capacity 21D Surfer-State Anti-Surfer Expert (right-sized for fast RoboRumble CPU & low heap!)
                 this.antiSurfDeepModel = new DuelKnnAimModel("AntiSurfDeep", new DuelWaveKNN<>(
                         new int[]{F_VIRTUALITY, F_POWER, F_BFT, F_ACCEL, F_VEL, F_LATVEL, F_ADVDIR, F_DIRCHANGE, F_DECEL,
                                 F_DIST5, F_DIST10, F_TURN_RATE, F_CURGF, F_ACTIVE_WAVES, F_MAEWALL_A, F_MAEWALL_R,
@@ -12226,7 +12373,7 @@ public class NeuroVortex extends AdvancedRobot {
                                 {1.4}, {0.85}, {3.9}, {4.5}, {1.3}, {1.9}, {1.3}, {1.2}, {1.4},
                                 {1.4}, {0.7}, {1.8}, {2.2}, {1.5}, {2.4}, {1.4},
                                 {0.9}, {0.8}, {2.0}, {1.6}, {0.9}},
-                        -0.88, 5.0, 100, 50000), null);
+                        -0.88, 5.0, 95, 28000), null);
 
                 // Complementary L2 Squared-Euclidean Anti-Surfer Expert + SwiGLU cross-attention (distinct L2 Voronoi geometry!)
                 this.euclidAntiModel = new DuelKnnAimModel("EuclidAS+NN", new DuelWaveKNN<>(
@@ -12237,7 +12384,7 @@ public class NeuroVortex extends AdvancedRobot {
                                 {1.3}, {0.8}, {3.2}, {3.6}, {1.4}, {1.8}, {1.4}, {1.3}, {1.4},
                                 {1.4}, {0.9}, {1.7}, {2.0}, {1.4}, {2.2}, {1.4},
                                 {1.0}, {0.9}, {1.9}},
-                        -0.38, 4.5, 85, 30000, true), antiSurfNN);
+                        -0.38, 4.5, 85, 22000, true), antiSurfNN);
 
                 this.stealthModel = new DuelKnnAimModel("StealthClean", new DuelWaveKNN<>(
                         new int[]{F_BFT, F_ACCEL, F_VEL, F_LATVEL, F_ADVDIR, F_DIRCHANGE, F_DECEL,
@@ -12692,15 +12839,20 @@ public class NeuroVortex extends AdvancedRobot {
                 }
                 double liveWavesNorm = clip(liveRealWaves / 3.0, 0.0, 1.0);
 
-                if (hasFired && bulletPower > 0.099999 && gs.myHistory.size() >= 2 && gs.enemyHistory.size() >= 2) {
+                boolean spawnVirtualNow = (gs.cpuGuardLevel == 0);
+                if ((doFire || (hasFired && spawnVirtualNow)) && bulletPower > 0.099999 && gs.myHistory.size() >= 2 && gs.enemyHistory.size() >= 2) {
                     DuelAimWave aw = new DuelAimWave(field, aimWaves, gs.myHistory, gs.enemyHistory,
                             bulletPower, doFire, bot.getGunHeadingRadians());
                     aw.lastRealHitGF = lastEnemyRealHitGF;
                     aw.lastHitRecency = clip((gs.gameTime - lastEnemyRealHitTime) / 100.0, 0.0, 1.0);
                     aw.activeRealWavesNorm = liveWavesNorm;
-                    aw.circPredGF = predictExactCircularWallGF(aw);
-                    aw.circClean = (steadyMotionTicks >= 1 && !lastCircWillHitWall && !nearSegmentFlipNow);
-                    aw.pifPredGF = predictDuelPifGF(aw);
+                    boolean evalWaveExperts = (gs.cpuGuardLevel == 0)
+                            && (doFire || expertObs < 12 || pifHitEma >= 0.35 || circHitEma >= 0.35 || (gs.gameTime & 7L) == 0L);
+                    if (evalWaveExperts) {
+                        aw.circPredGF = predictExactCircularWallGF(aw);
+                        aw.circClean = (steadyMotionTicks >= 1 && !lastCircWillHitWall && !nearSegmentFlipNow);
+                        aw.pifPredGF = predictDuelPifGF(aw);
+                    }
                     aw.isStealthShot = (doFire && mover.stealthActive);
                     aw.wasShadowShot = (doFire && isShadowing);
                     if (doFire) {
@@ -12735,7 +12887,11 @@ public class NeuroVortex extends AdvancedRobot {
                     lastCircWillHitWall = (circRes[1] > 0.5);
                     lastCircFlightTicks = circRes[2];
                     double circGF = w.getGF(Utils.normalRelativeAngle(circBearing - w.absoluteBearing));
-                    double[] pifRes = predictDuelPif(w, leadT, 0);
+                    boolean needPifNow = gs.enemyIsAlive && !trulyStationary && duelPif.count >= 40
+                            && (ticksUntilFire <= 1 || "SymPIF".equals(lastChosenExpert))
+                            && (gs.cpuGuardLevel == 0 || pifHitEma >= 0.45)
+                            && (expertObs < 12 || pifHitEma >= 0.35 || (ticksUntilFire == 0 && (gs.gameTime & 3L) == 0L));
+                    double[] pifRes = needPifNow ? predictDuelPif(w, leadT, 0) : new double[]{circBearing, 0.0};
                     double pifBearing = pifRes[0];
                     lastPifConf = pifRes[1];
                     double pifGF = w.getGF(Utils.normalRelativeAngle(pifBearing - w.absoluteBearing));
@@ -12784,7 +12940,7 @@ public class NeuroVortex extends AdvancedRobot {
                         aimAtBearing(bot, pifBearing, applyShieldNoise);
                         isShadowing = false;
                         lastChosenExpert = "SymPIF";
-                        if (ticksUntilFire <= 1) {
+                        if (ticksUntilFire == 0 && gs.cpuGuardLevel == 0) {
                             for (int k = 0; k < experts.length; k++) {
                                 lastExpertPredGF[k] = (k == 0 && mover.stealthActive && stealthModel.hasData())
                                         ? stealthModel.getAimGFFast(w)
@@ -12796,7 +12952,7 @@ public class NeuroVortex extends AdvancedRobot {
                         aimAtBearing(bot, circBearing, applyShieldNoise);
                         isShadowing = false;
                         lastChosenExpert = "ExactCirc";
-                        if (ticksUntilFire <= 1) {
+                        if (ticksUntilFire == 0 && gs.cpuGuardLevel == 0) {
                             for (int k = 0; k < experts.length; k++) {
                                 lastExpertPredGF[k] = (k == 0 && mover.stealthActive && stealthModel.hasData())
                                         ? stealthModel.getAimGFFast(w)
@@ -12818,8 +12974,18 @@ public class NeuroVortex extends AdvancedRobot {
                             lastExpertPredGF[1] = sgf8;
                         }
                     } else if (ticksUntilFire > 1) {
+                        if (gs.cpuGuardLevel == 0 && ticksUntilFire == 2) {
+                            double gf = firingModel.getAimGFFast(w);
+                            pointGun(bot, w, gf, applyShieldNoise);
+                        } else {
+                            aimAtBearing(bot, circBearing, applyShieldNoise);
+                        }
+                        lastChosenExpert = firingModel.name;
+                    } else if (gs.cpuGuardLevel >= 1) {
+                        // Adaptive CPU Guard: query only the single top firing expert with capped k (zero skipped turns!)
                         double gf = firingModel.getAimGFFast(w);
                         pointGun(bot, w, gf, applyShieldNoise);
+                        isShadowing = false;
                         lastChosenExpert = firingModel.name;
                     } else {
                         List<Double> gfs = new ArrayList<>();
@@ -12838,8 +13004,10 @@ public class NeuroVortex extends AdvancedRobot {
                                     gfs.add(egf);
                                     activeExp[k] = true;
                                     activeWSum += moeWeights[k];
+                                } else if (experts[k].hasData()) {
+                                    lastExpertPredGF[k] = experts[k].getAimGFFast(w);
                                 } else {
-                                    lastExpertPredGF[k] = experts[k].hasData() ? experts[k].getAimGFFast(w) : gfs.get(0);
+                                    lastExpertPredGF[k] = Double.NaN;
                                 }
                             }
                         } else {
