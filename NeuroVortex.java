@@ -394,7 +394,7 @@ public class NeuroVortex extends AdvancedRobot {
             double rawDrop = st.energy - eEnergy + st.pendingEnergyGain - st.pendingEnergyLoss;
             double wallHitLoss = 0.0;
             boolean nearWall = (ex <= 20.5 || ex >= bfWidth - 20.5 || ey <= 20.5 || ey >= bfHeight - 20.5);
-            if (nearWall && Math.abs(eVel) < 0.01 && Math.abs(st.velocity) > 2.0) {
+            if (nearWall && Math.abs(eVel) < 0.01 && Math.abs(st.velocity) > 1.0) {
                 double prevV = Math.abs(st.velocity);
                 double moveDist = Math.hypot(ex - st.x, ey - st.y);
                 double vMin = Math.max(moveDist, Math.max(0.0, prevV - 2.0));
@@ -402,7 +402,9 @@ public class NeuroVortex extends AdvancedRobot {
                 double minWallLoss = Math.max(0.0, vMin * 0.5 - 1.0);
                 double maxWallLoss = Math.max(0.0, vMax * 0.5 - 1.0);
                 double predWallLoss = Math.max(0.0, prevV * 0.5 - 1.0);
-                if (rawDrop > maxWallLoss + 1e-4 && rawDrop - predWallLoss <= 0.09) {
+                if (rawDrop - predWallLoss > 3.0001 && rawDrop - maxWallLoss <= 3.0001) {
+                    wallHitLoss = Math.min(maxWallLoss, Math.max(predWallLoss, rawDrop - 3.0));
+                } else if (rawDrop > maxWallLoss + 1e-4 && rawDrop - predWallLoss <= 0.09) {
                     wallHitLoss = minWallLoss;
                 } else {
                     wallHitLoss = predWallLoss;
@@ -9197,9 +9199,8 @@ public class NeuroVortex extends AdvancedRobot {
                 double zapDamage = (Math.abs(rawZap - 0.1) < 1e-4) ? 0.1 : 0.0;
                 double rawDrop = prevEn.energy - enemyState.energy - zapDamage;
                 double wallDamage = 0.0;
-                if (!enemyFuture.isEmpty()
-                        && Math.abs(enemyState.velocity) == 0.0
-                        && Math.abs(prevEn.velocity) > 2.0
+                if (Math.abs(enemyState.velocity) == 0.0
+                        && Math.abs(prevEn.velocity) > 1.0
                         && field.wallDistance(enemyState.location) < 20.0) {
                     double prevV = Math.abs(prevEn.velocity);
                     double moveDist = prevEn.location.distance(enemyState.location);
@@ -9207,16 +9208,23 @@ public class NeuroVortex extends AdvancedRobot {
                     double vMax = Math.min(8.0, prevV + 1.0);
                     double minWallDmg = Math.max(0.0, vMin * 0.5 - 1.0);
                     double maxWallDmg = Math.max(0.0, vMax * 0.5 - 1.0);
-                    double predWallDmg = Math.max(0.0, Math.abs(enemyFuture.get(0).velocity) * 0.5 - 1.0);
-                    if (prevEn.gunHeat < 1e-4 && rawDrop > maxWallDmg + 1e-4 && rawDrop - predWallDmg <= 0.09999) {
+                    double predV = enemyFuture.isEmpty() ? prevV : Math.abs(enemyFuture.get(0).velocity);
+                    double predWallDmg = Math.max(0.0, predV * 0.5 - 1.0);
+                    if (prevEn.gunHeat < 1e-4 && rawDrop - predWallDmg > 3.0001 && rawDrop - maxWallDmg <= 3.0001) {
+                        // Mathematically impossible without firing: enemy accelerated into wall (>2.0) to push total drop >3.0!
+                        wallMaskingDetected = true;
+                        wallMaskingCount++;
+                        wallDamage = Math.min(maxWallDmg, Math.max(predWallDmg, rawDrop - 3.0));
+                    } else if (prevEn.gunHeat < 1e-4 && rawDrop > maxWallDmg + 1e-4 && rawDrop - predWallDmg <= 0.09999) {
                         // Mathematically impossible without firing: enemy decelerated into wall to mask shot!
                         wallMaskingDetected = true;
                         wallMaskingCount++;
                         wallDamage = minWallDmg;
                     } else if (wallMaskingDetected && prevEn.gunHeat < 1e-4
-                            && rawDrop - minWallDmg > 0.09999 && rawDrop - minWallDmg < 3.0001) {
+                            && rawDrop - minWallDmg > 0.09999 && rawDrop - maxWallDmg <= 3.0001) {
                         wallMaskingCount++;
-                        wallDamage = minWallDmg;
+                        wallDamage = (rawDrop - minWallDmg > 3.0001)
+                                ? Math.min(maxWallDmg, rawDrop - 3.0) : minWallDmg;
                     } else {
                         wallDamage = predWallDmg;
                         if (prevEn.gunHeat < 1e-4
