@@ -13,6 +13,7 @@
 // version 0.8: reduced dimension, low weight on wall distance
 // version 0.9: no weight on fired response
 // version 1.0: NUM_NEAREST tweak
+// version 1.1: fix bugs
 
 package stelo;
 
@@ -45,14 +46,16 @@ public class Spread extends TeamRobot {
 
     private static double lastMyVelocity;
 
-	private static Vector velocities = new Vector();
-	private static Vector headingChanges = new Vector();
+	private static ArrayList<ArrayList<Double>> robotVelocities = new ArrayList<>();
+	private static ArrayList<ArrayList<Double>> robotHeadingChanges = new ArrayList<>();
+	private static ArrayList<ArrayList<Integer>> robotSegments = new ArrayList<>();
+	private static ArrayList<Double> robotLastHeading = new ArrayList<>();
+	private static ArrayList<Long> robotLastScanTime = new ArrayList<>();
+	private static ArrayList<Integer> robotCurrentSegment = new ArrayList<>();
 
-	private static final int ROBOT_INDEXES = 20;
-	private static Vector[] fireTimeLog = new Vector[ROBOT_INDEXES];
+	private static ArrayList<Vector> fireTimeLog = new ArrayList<>();
 			
 	private static double MAX_ESCAPE_ANGLE = 0.9;
-	private static double lastEnemyHeading = Double.POSITIVE_INFINITY;
 	private static double enemyDistance;
 	private static double absBearing;
 	private static double lastBearingOffset;
@@ -91,6 +94,23 @@ public class Spread extends TeamRobot {
 		} else {
 			num = robotNum.size();
 			robotNum.put(name, num);
+			while (fireTimeLog.size() <= num) {
+				fireTimeLog.add(new Vector());
+			}
+			while (robotVelocities.size() <= num) {
+				robotVelocities.add(new ArrayList<Double>());
+				robotHeadingChanges.add(new ArrayList<Double>());
+				robotSegments.add(new ArrayList<Integer>());
+				robotLastHeading.add(Double.POSITIVE_INFINITY);
+				robotLastScanTime.add(-1L);
+				robotCurrentSegment.add(0);
+			}
+			while (EnemyWave.factorLogs.size() <= num) {
+				Vector fl = new Vector(10000);
+				fl.add(new FactorLog(new double[NUM_FACTOR], 0.0, 1.0)); // GF 0
+				fl.add(new FactorLog(new double[NUM_FACTOR], 1.0, 1.0)); // GF 1
+				EnemyWave.factorLogs.add(fl);
+			}
 			return num;
 		}
 	}
@@ -100,8 +120,10 @@ public class Spread extends TeamRobot {
 		public Point2D.Double location;
 		public Point2D.Double firstLocation;
 		public Point2D.Double lastLocation;
+		public Point2D.Double lastScanLocation;
 		public double lastVelocity;
   	  	public double lastEnergy;
+		public double expectedEnergy;
   	  	public double bulletPower = 0.1;
     	public ArrayList<Integer> surfDirections;
     	public ArrayList<Double> surfAbsBearings;	
@@ -112,8 +134,10 @@ public class Spread extends TeamRobot {
 			location = _location;
 			firstLocation = (Point2D.Double) location.clone();
 			lastLocation = _lastLocation;
+			lastScanLocation = (Point2D.Double) location.clone();
 			lastVelocity = _lastVelocity;
 			lastEnergy = _lastEnergy;
+			expectedEnergy = _lastEnergy;
 			surfDirections = _surfDirections;
 			surfAbsBearings = _surfAbsBearings;
 		}
@@ -137,35 +161,31 @@ public class Spread extends TeamRobot {
 //        setAdjustRadarForGunTurn(true);
 		setAdjustRadarForRobotTurn(true);
 		
-		if (getRoundNum() == 0) {
-			for (int i = 0; i < ROBOT_INDEXES; i++) {
-				fireTimeLog[i] = new Vector();
-				EnemyWave.factorLogs[i] = new Vector(10000);
-				EnemyWave.factorLogs[i].add(new FactorLog(new double[NUM_FACTOR], 0.0, 1.0)); // GF 0
-				EnemyWave.factorLogs[i].add(new FactorLog(new double[NUM_FACTOR], 1.0, 1.0)); // GF 1					
-			}
-		}
-
 		field = new java.awt.geom.Rectangle2D.Double(0, 0, getBattleFieldWidth(), getBattleFieldHeight());
 		_fieldRect = new java.awt.geom.Rectangle2D.Double(18, 18, getBattleFieldWidth() + 1 - 18*2, getBattleFieldHeight() + 1 - 18*2);
 		_moveFieldRect = new java.awt.geom.Rectangle2D.Double(30, 30, getBattleFieldWidth() + 1 - 30*2, getBattleFieldHeight() + 1 - 30*2);
 		center = new Point2D.Double(field.getWidth() / 2.0, field.getHeight() / 2.0);
 		EnemyWave.MAX_DISTANCE = Math.hypot(getBattleFieldWidth(), getBattleFieldHeight());
 		enemyInfos.clear();
+		for (int i = 0; i < robotLastHeading.size(); i++) {
+			robotLastHeading.set(i, Double.POSITIVE_INFINITY);
+			robotLastScanTime.set(i, -1L);
+			robotCurrentSegment.set(i, robotCurrentSegment.get(i) + 1);
+		}
 		
 		ramming = false;
 		
-		if (enemyFire > 0) { // decay
+		if (enemyFire > 20.0) { // decay
 			double decayFactor = enemyFire / 20.0;
 			enemyFire /= decayFactor;
 			enemyHit /= decayFactor;
 		}
-		if (enemyFireNormal > 0) { // decay
+		if (enemyFireNormal > 20.0) { // decay
 			double decayFactor = enemyFireNormal / 20.0;
 			enemyFireNormal /= decayFactor;
 			enemyHitNormal /= decayFactor;
 		}
-		if (enemyFireFlat > 0) { // decay
+		if (enemyFireFlat > 20.0) { // decay
 			double decayFactor = enemyFireFlat / 20.0;
 			enemyFireFlat /= decayFactor;
 			enemyHitFlat /= decayFactor;			
@@ -213,22 +233,65 @@ public class Spread extends TeamRobot {
 		Point2D.Double enemyLocation = (Point2D.Double) project(_myLocation, absBearing, e.getDistance());
 		int rn = robotNameToNum(e.getName());
 		if (!isTeammate(e.getName())) { // update enemy info
+			// log per-robot movement history (1-tick resolution, segmented by round/gaps)
+			long scanTime = e.getTime();
+			long prevScanTime = robotLastScanTime.get(rn);
+			double prevHeading = robotLastHeading.get(rn);
+			double curHeading = e.getHeadingRadians();
+			double curVel = e.getVelocity();
+			ArrayList<Double> rVels = robotVelocities.get(rn);
+			ArrayList<Double> rHcs = robotHeadingChanges.get(rn);
+			ArrayList<Integer> rSegs = robotSegments.get(rn);
+			if (prevScanTime < 0 || scanTime > prevScanTime) {
+				long dt = prevScanTime < 0 ? 1 : (scanTime - prevScanTime);
+				int seg = robotCurrentSegment.get(rn);
+				if (prevHeading == Double.POSITIVE_INFINITY || dt > 10) {
+					seg++;
+					robotCurrentSegment.set(rn, seg);
+					rVels.add(curVel);
+					rHcs.add(0.0);
+					rSegs.add(seg);
+				} else {
+					double hcStep = Utils.normalRelativeAngle(curHeading - prevHeading) / dt;
+					for (int step = 0; step < dt; step++) {
+						rVels.add(curVel);
+						rHcs.add(hcStep);
+						rSegs.add(seg);
+					}
+				}
+				robotLastHeading.set(rn, curHeading);
+				robotLastScanTime.set(rn, scanTime);
+			}
+
 			EnemyInfo tInfo = (EnemyInfo) enemyInfos.get((Object) e.getName());
 			long lastScan = 0;
+			double energyDrop = 0.0;
+			Point2D.Double prevScanLocation = enemyLocation;
 			if (tInfo == null) {// new enemy
-				enemyInfos.put(e.getName(), new EnemyInfo(e, enemyLocation, enemyLocation, e.getVelocity(), e.getEnergy(), new ArrayList(), new ArrayList()));
-				tInfo = (EnemyInfo) enemyInfos.get((Object) e.getName());
+				tInfo = new EnemyInfo(e, enemyLocation, enemyLocation, e.getVelocity(), e.getEnergy(), new ArrayList<Integer>(), new ArrayList<Double>());
+				enemyInfos.put(e.getName(), tInfo);
 			} else {
 				lastScan = tInfo.sre.getTime();
-				enemyInfos.put(e.getName(), new EnemyInfo(e, enemyLocation, tInfo.location, tInfo.sre.getVelocity(), tInfo.sre.getEnergy(), tInfo.surfDirections, tInfo.surfAbsBearings));
+				prevScanLocation = tInfo.lastScanLocation;
+				if (e.getTime() > lastScan) {
+					energyDrop = tInfo.expectedEnergy - e.getEnergy();
+				}
+				tInfo.lastVelocity = tInfo.sre.getVelocity();
+				tInfo.lastEnergy = tInfo.expectedEnergy;
+				tInfo.expectedEnergy = e.getEnergy();
+				tInfo.lastLocation = prevScanLocation;
+				tInfo.lastScanLocation = (Point2D.Double) enemyLocation.clone();
+				tInfo.location = enemyLocation;
+				tInfo.sre = e;
 			}
 			tInfo.lateralMyVelocity = getVelocity() * Math.sin(e.getBearingRadians());
       	  	tInfo.surfDirections.add(0, new Integer((tInfo.lateralMyVelocity >= 0) ? 1 : -1));
      	   	tInfo.surfAbsBearings.add(0, new Double(absBearing + Math.PI));
+			if (tInfo.surfDirections.size() > 5) tInfo.surfDirections.remove(tInfo.surfDirections.size() - 1);
+			if (tInfo.surfAbsBearings.size() > 5) tInfo.surfAbsBearings.remove(tInfo.surfAbsBearings.size() - 1);
 			
 	        // check energyDrop, adding enemy wave
 			{
-	    	    double energyDrop = tInfo.lastEnergy - tInfo.sre.getEnergy();
 				if (energyDrop < 3.01 && energyDrop > 0.09 && tInfo.surfDirections.size() > 2) {
   	      			tInfo.bulletPower = energyDrop;
 					enemyFiredThisRound = true;
@@ -263,10 +326,9 @@ public class Spread extends TeamRobot {
 	           			_enemyWaves.add(ew);
 					}*/
 					
-   	         			EnemyWave ew = new EnemyWave(rn, tInfo.bulletPower, info, (Point2D.Double) tInfo.lastLocation.clone()); // last tick, because that needs the previous enemy location as the source of the wave
-   	  		       		//ew.fireTime = getTime() - 2 - (getTime() - 1 - lastScan);
-						ew.fireTime = lastScan - 1;
-						ew.distanceTraveled = bulletVelocity(tInfo.bulletPower);
+   	         			EnemyWave ew = new EnemyWave(rn, tInfo.bulletPower, info, (Point2D.Double) prevScanLocation.clone()); // last tick, because that needs the previous enemy location as the source of the wave
+   	  		       		ew.fireTime = lastScan;
+						ew.distanceTraveled = (getTime() - ew.fireTime) * ew.bulletVelocity;
 						ew.direction = ((Integer) tInfo.surfDirections.get(index)).intValue();
 						ew.directAngle = ((Double) tInfo.surfAbsBearings.get(index)).doubleValue();
 						ew.firstLocation = (Point2D.Double)_myLocation.clone();
@@ -314,6 +376,7 @@ public class Spread extends TeamRobot {
 
 		eInfo = selectEnemy();
 		if (eInfo == null) eInfo = (EnemyInfo) enemyInfos.get((Object) e.getName());
+		if (eInfo == null) return;
 		e = eInfo.sre;
 		enemyLocation = eInfo.location;
 		// absBearing = e.getBearingRadians() + getHeadingRadians();
@@ -328,7 +391,8 @@ public class Spread extends TeamRobot {
 		enemyVelocity = e.getVelocity();
 		double velocity = getVelocity();
 //		double lateralVelocity = velocity * Math.sin(e.getBearingRadians());
-		double enemyLateralVelocity = enemyVelocity * Math.sin(e.getBearingRadians());
+		double enemyLateralVelocity = enemyVelocity * Math.sin(e.getHeadingRadians() - absBearing);
+		if (enemyLateralVelocity != 0) lateralDirection = Math.signum(enemyLateralVelocity);
 		
 		if (enemyVelocity != 0) enemyDir = Math.signum(enemyVelocity); // enemy direction
 		enemyTimeSinceDir++;
@@ -372,14 +436,6 @@ public class Spread extends TeamRobot {
             		- getRadarHeadingRadians());
 				setTurnRadarRightRadians(radarDirection * Double.POSITIVE_INFINITY);	
 			}	
-		}
-		{
-			velocities.add(new Double(e.getVelocity()));
-			if (lastEnemyHeading == Double.POSITIVE_INFINITY) lastEnemyHeading = e.getHeadingRadians();
-			double hc = Utils.normalRelativeAngle(e.getHeadingRadians() - lastEnemyHeading);
-			headingChanges.add(new Double(hc));
-//			sinHeadingChanges.add(new Double(Math.sin(hc)));
-//			cosHeadingChanges.add(new Double(Math.cos(hc)));
 		}
 	
 //        _surfDirections.add(0, new Integer((lateralVelocity >= 0) ? 1 : -1));
@@ -429,7 +485,7 @@ public class Spread extends TeamRobot {
 		
 		Wave wave = new Wave(this, Rules.getBulletSpeed(bulletPower));
 		wave.gunLocation = new Point2D.Double(getX(), getY());
-		Wave.targetLocation = eInfo.location;
+		wave.targetName = e.getName();
 		wave.lateralDirection = lateralDirection;
 		wave.bulletPower = bulletPower;
 		wave.bearing = absBearing;
@@ -473,8 +529,11 @@ public class Spread extends TeamRobot {
 				//ftWeight *= 28.0; // weight on response on fire
 //				ftWeight *= 100.0; // weight on response on fire
 				
-				int ft = velocities.size() - 1;		
-				fireTimeLog[rn].add(new FireTimeLog(info, ft, ftWeight));
+				int targetRn = robotNameToNum(e.getName());
+				int ft = robotVelocities.get(targetRn).size() - 1;		
+				if (ft >= 0) {
+					fireTimeLog.get(targetRn).add(new FireTimeLog(info, ft, ftWeight));
+				}
 			}
 //		}
 		}
@@ -486,7 +545,6 @@ public class Spread extends TeamRobot {
 		setTurnGunRightRadians(Utils.normalRelativeAngle(absBearing - getGunHeadingRadians() + lastBearingOffset));
 		
 
-		lastEnemyHeading = e.getHeadingRadians();
 		//lastEnemyVelocity = enemyVelocity;
 		//lastEnemyEnergy = e.getEnergy();
 		lastMyVelocity = getVelocity();
@@ -545,6 +603,7 @@ public class Spread extends TeamRobot {
 		//double dist = eInfo == null || eInfo.lastLocation == null ? Math.random() * 20.0 + 160.0 : Math.max(eInfo.lastLocation.distance(_myLocation) / 3.0, 160.0);
 		//double dist = 140.0;
 		double surfAngle = doSurfingMelee();
+		if (ramming) return;
 		for (int i = 0; i < numPoints; i++) {
 			//double dist = Math.random() * 200.0 + 40.0;
 			//double dist = 200.0;
@@ -630,7 +689,7 @@ public class Spread extends TeamRobot {
 	}
 
 	static class Wave extends Condition {
-		static Point2D targetLocation;
+		String targetName;
 
 		double bulletPower;
 		Point2D gunLocation;
@@ -651,11 +710,17 @@ public class Spread extends TeamRobot {
 		public boolean test() {
 			// advance
 			distanceTraveled += 20.0 - 3.0 * bulletPower;
+			EnemyInfo targetInfo = enemyInfos != null ? enemyInfos.get(targetName) : null;
+			if (targetInfo == null) {
+				robot.removeCustomEvent(this);
+				return false;
+			}
+			Point2D targetLocation = targetInfo.location;
 			
 			// has arrived?
 			if (distanceTraveled > gunLocation.distance(targetLocation) - 18) {
 				lastAngle = Utils.normalRelativeAngle(absoluteBearing(gunLocation, targetLocation) - bearing);
-				lastGuessFactor = limit(1.0, lastAngle / maxEscapeAngle * lateralDirection, 1.0);
+				lastGuessFactor = limit(-1.0, lastAngle / maxEscapeAngle * lateralDirection, 1.0);
 				robot.removeCustomEvent(this);
 			}
 			return false;
@@ -710,7 +775,7 @@ public class Spread extends TeamRobot {
 				
 		// melee move
 		if (destination != null) g.drawOval((int) (destination.getX() - 25), (int) (destination.getY() - 25), 50, 50);
-		if (lastDestination != null) g.drawLine((int) lastDestination.getX(), (int) lastDestination.getY(), (int) destination.getX(), (int) destination.getY());
+		if (lastDestination != null && destination != null) g.drawLine((int) lastDestination.getX(), (int) lastDestination.getY(), (int) destination.getX(), (int) destination.getY());
 
 		// my position		
 		//g.setColor(Color.red);
@@ -719,23 +784,25 @@ public class Spread extends TeamRobot {
 		//g.fillOval((int) (getX() - 35), (int) (getY() - 35), 70, 70);
 		
 		// enemies' positions
-		Set infosSet = enemyInfos.entrySet();
-		Iterator itr = infosSet.iterator();
-		while (itr.hasNext()) {
-			Map.Entry me = (Map.Entry) itr.next();
-			EnemyInfo info = (EnemyInfo) me.getValue();
-			String name = (String) me.getKey();
+		if (enemyInfos != null) {
+			Set infosSet = enemyInfos.entrySet();
+			Iterator itr = infosSet.iterator();
+			while (itr.hasNext()) {
+				Map.Entry me = (Map.Entry) itr.next();
+				EnemyInfo info = (EnemyInfo) me.getValue();
+				String name = (String) me.getKey();
 
-			g.setColor(Color.white);
-			g.drawOval((int) (info.location.getX() - 25), (int) (info.location.getY() - 25), 50, 50);
-			if (name.compareTo(lastTargetName) == 0) {
-				g.setColor(new Color(255, 64, 64, 50));
-				g.fillOval((int) (info.location.getX() - 35), (int) (info.location.getY() - 35), 70, 70);
+				g.setColor(Color.white);
+				g.drawOval((int) (info.location.getX() - 25), (int) (info.location.getY() - 25), 50, 50);
+				if (name.compareTo(lastTargetName) == 0) {
+					g.setColor(new Color(255, 64, 64, 50));
+					g.fillOval((int) (info.location.getX() - 35), (int) (info.location.getY() - 35), 70, 70);
+				}
 			}
 		}
 	
 		// enemy wave
-		{
+		if (_enemyWaves != null) {
 			long time = getTime();
 	        for (int x = 0; x < _enemyWaves.size(); x++) {
 	            EnemyWave ew = (EnemyWave) _enemyWaves.get(x);
@@ -756,7 +823,7 @@ public class Spread extends TeamRobot {
 
 	// statistical movement reconstructor
 	private double bestBearingOffset(ScannedRobotEvent e, double bulletPower, double absBearing, double[] info) {
-		final double angleThreshold = Math.atan(36.0 / e.getDistance()); // 18.0
+		final double angleThreshold = Math.atan(36.0 / Math.max(1.0, enemyDistance)); // 18.0
 		// final double angleThreshold = Math.atan(1.0 / e.getDistance()); // pixel accuracy
 		final double maxEscapeAngle = maxEscapeAngle(bulletVelocity(bulletPower));
 		final int binSize = (int) (maxEscapeAngle * 2.0 / angleThreshold) + 1;
@@ -764,7 +831,8 @@ public class Spread extends TeamRobot {
 		final double bulletSpeed = (20.0 - 3.0 * bulletPower);
 		
 		int rn = robotNameToNum(e.getName());
-		final int NUM_NEAREST = Math.max(Math.min(10, fireTimeLog[rn].size()), fireTimeLog[rn].size() / 40);
+		Vector ftLog = fireTimeLog.get(rn);
+		final int NUM_NEAREST = Math.max(Math.min(10, ftLog.size()), ftLog.size() / 40);
 		FireTimeLog[] nearestLogs = new FireTimeLog[NUM_NEAREST];
 		double[] diffs = new double[NUM_NEAREST];
 		{ // find k-nearest neighbors
@@ -774,8 +842,8 @@ public class Spread extends TeamRobot {
 			}
 		
 			// fill nearestLogs
-			for (int i = fireTimeLog[rn].size() - 1; i >=0; i--) {
-				FireTimeLog fl = (FireTimeLog) fireTimeLog[rn].get(i);
+			for (int i = ftLog.size() - 1; i >=0; i--) {
+				FireTimeLog fl = (FireTimeLog) ftLog.get(i);
 				final double d = difference(info, fl.info);
 				if (d < diffs[maxIndex]) {
 					diffs[maxIndex] = d;
@@ -792,7 +860,11 @@ public class Spread extends TeamRobot {
 //		System.out.println("binSize: " + binSize + " choices: " + ft.size());
 
 		int maxIndex = 0;		
-		final int lastIndex = velocities.size() - 1;
+		ArrayList<Double> rVels = robotVelocities.get(rn);
+		ArrayList<Double> rHcs = robotHeadingChanges.get(rn);
+		ArrayList<Integer> rSegs = robotSegments.get(rn);
+		final int lastIndex = rVels.size() - 1;
+		if (lastIndex < 0) return 0.0;
 		
 		final double initialHeading = e.getHeadingRadians();
 		final double eV = e.getVelocity();
@@ -802,8 +874,10 @@ public class Spread extends TeamRobot {
 		for (int fi = 0; fi < NUM_NEAREST; fi++) {
 			if (nearestLogs[fi] == null) continue;
 			final int i = nearestLogs[fi].fireTime;
+			if (i < 0 || i > lastIndex) continue;
+			final int startSeg = rSegs.get(i);
 			double sign = 1.0;
-			if (((Double) velocities.get(i)).doubleValue() * enemyDirection < 0)
+			if (rVels.get(i) * enemyDirection < 0)
 				sign = -1.0;
 		
 			// reconstruct enemy movement and find the most popular angle
@@ -821,7 +895,7 @@ public class Spread extends TeamRobot {
 				eX += v * Math.sin(heading);
 				eY += v * Math.cos(heading);		
 				
-				if (!_fieldRect.contains(new Point2D.Double(eX + _myLocation.getX(), eY + _myLocation.getY()))) {
+				if (!_fieldRect.contains(eX + _myLocation.getX(), eY + _myLocation.getY())) {
 					inField = false;
 					break;
 				}
@@ -829,10 +903,10 @@ public class Spread extends TeamRobot {
 				//eX = limit(-_myLocation.getX(), eX, field.getWidth() - _myLocation.getX());
 				//eY = limit(-_myLocation.getY(), eY, field.getHeight() - _myLocation.getY());
 				
-				v = sign * ((Double) velocities.get(index)).doubleValue();
-				heading += sign * ((Double) headingChanges.get(index)).doubleValue();
+				v = sign * rVels.get(index);
+				heading += sign * rHcs.get(index);
 				
-				if (index + 1 <= lastIndex) {
+				if (index + 1 <= lastIndex && rSegs.get(index + 1) == startSeg) {
 					index++;
 				} else {
 					inField = false;
@@ -850,9 +924,9 @@ public class Spread extends TeamRobot {
 				double angle = Utils.normalRelativeAngle(Math.atan2(eX, eY) - absBearing);
 
 				int binIndex = (int) limit(0, ((angle + maxEscapeAngle) / angleThreshold), binSize - 1);
-				metaAngle[binIndex] = angle;
-				
-				statBin[binIndex] += nearestLogs[fi].weight / diffs[fi];
+				double w = nearestLogs[fi].weight / (diffs[fi] + 1e-6);
+				metaAngle[binIndex] += angle * w;
+				statBin[binIndex] += w;
 				if (statBin[binIndex] > statBin[maxIndex]) {
 					maxIndex = binIndex;
 				}
@@ -873,7 +947,7 @@ public class Spread extends TeamRobot {
 				maxIndex = x;
 		}
 		return (double) (maxIndex - middleIndex) / binSize * 2.0 * maxEscapeAngle;*/
-		return metaAngle[maxIndex];
+		return statBin[maxIndex] > 0.0 ? metaAngle[maxIndex] / statBin[maxIndex] : 0.0;
 	}
 
 	// area targeting
@@ -889,7 +963,7 @@ public class Spread extends TeamRobot {
 		EnemyInfo lastEnemy = (EnemyInfo) enemyInfos.get((Object) lastTargetName);
 		int maxIndex = 0;
 		if (lastEnemy != null) {
-			double angle = Utils.normalRelativeAngle(Math.atan2(lastEnemy.location.getX() - _myLocation.getX(), lastEnemy.location.getY() - _myLocation.getY()));
+			double angle = Utils.normalAbsoluteAngle(Math.atan2(lastEnemy.location.getX() - _myLocation.getX(), lastEnemy.location.getY() - _myLocation.getY()));
 			maxIndex = (int) limit(0, (angle / angleThreshold), binSize - 1);
 		}
 					
@@ -899,12 +973,12 @@ public class Spread extends TeamRobot {
 			EnemyInfo info = (EnemyInfo) itr.next();
 			if (info.sre.getEnergy() == 0.0) return info; // disabled bot
 			//if (info.sre.getEnergy() <= 6.0) return info; // to achieve killing bonus
-			double angle = Utils.normalRelativeAngle(Math.atan2(info.location.getX() - _myLocation.getX(), info.location.getY() - _myLocation.getY()));
+			double angle = Utils.normalAbsoluteAngle(Math.atan2(info.location.getX() - _myLocation.getX(), info.location.getY() - _myLocation.getY()));
 
 			int binIndex = (int) limit(0, (angle / angleThreshold), binSize - 1);
 			double distance = info.location.distance(_myLocation);
-			double robotSizeRadians = 36.0 / Math.max(0.0, distance - 18.0);
-			double escapeAngle = 2.0 * Math.asin(Rules.getBulletSpeed(3.0));
+			double robotSizeRadians = 36.0 / Math.max(1e-6, distance - 18.0);
+			double escapeAngle = 2.0 * maxEscapeAngle(Rules.getBulletSpeed(3.0));
 			double probHit = Math.min(1.0, robotSizeRadians / escapeAngle);
 			statBin[binIndex] += probHit; // prefer area with many bots
 			// if (metaEnemy[binIndex] == null || distance < metaEnemy[binIndex].location.distance(_myLocation))
@@ -943,8 +1017,7 @@ public class Spread extends TeamRobot {
             EnemyWave ew = (EnemyWave) _enemyWaves.get(x);
 
             ew.distanceTraveled = (time - ew.fireTime) * ew.bulletVelocity;
-            // if (ew.distanceTraveled > _myLocation.distance(ew.fireLocation) + 50) {
-			if (ew.distanceTraveled > _myLocation.distance(ew.fireLocation)) {
+            if (ew.distanceTraveled > _myLocation.distance(ew.fireLocation) + 50) {
 				if (flattening) {
 					logHitFlat(ew, _myLocation, 1.0);
 				}
@@ -1072,7 +1145,7 @@ public class Spread extends TeamRobot {
 			enemyHitNormal++;
 		
 		EnemyInfo tInfo = (EnemyInfo) enemyInfos.get((Object) e.getName());
-		if (tInfo != null) tInfo.lastEnergy += e.getBullet().getPower() * 3;
+		if (tInfo != null) tInfo.expectedEnergy += e.getBullet().getPower() * 3;
         // If the _enemyWaves collection is empty, we must have missed the
         // detection of this wave somehow.
         if (!_enemyWaves.isEmpty()) {
@@ -1081,10 +1154,12 @@ public class Spread extends TeamRobot {
             EnemyWave hitWave = null;
 
             // look through the EnemyWaves, and find one that could've hit us.
+            int shooterIdx = robotNameToNum(e.getName());
             for (int x = 0; x < _enemyWaves.size(); x++) {
                 EnemyWave ew = (EnemyWave)_enemyWaves.get(x);
 
-                if (Math.abs(ew.distanceTraveled -
+                if (ew.robotIndex == shooterIdx
+                    && Math.abs(ew.distanceTraveled -
                     _myLocation.distance(ew.fireLocation)) < 50
                     && Math.abs(bulletVelocity(e.getBullet().getPower()) 
                         - ew.bulletVelocity) < 0.001) {
@@ -1112,12 +1187,14 @@ public class Spread extends TeamRobot {
             EnemyWave hitWave = null;
 
             // look through the EnemyWaves, and find one that could've hit us.
+            int shooterIdx = robotNameToNum(bullet.getName());
             for (int x = 0; x < _enemyWaves.size(); x++) {
                 EnemyWave ew = (EnemyWave)_enemyWaves.get(x);
 
-                if (Math.abs(ew.distanceTraveled -
+                if (ew.robotIndex == shooterIdx
+                    && Math.abs(ew.distanceTraveled -
                     hitBulletLocation.distance(ew.fireLocation)) < 20
-                    && Math.abs(bulletVelocity(e.getBullet().getPower()) 
+                    && Math.abs(bulletVelocity(bullet.getPower()) 
                         - ew.bulletVelocity) < 0.001) {
                     hitWave = ew;
                     break;
@@ -1136,13 +1213,13 @@ public class Spread extends TeamRobot {
 
     public void onBulletHit(BulletHitEvent e) {
 		EnemyInfo tInfo = (EnemyInfo) enemyInfos.get((Object) e.getName());
-		if (tInfo != null) tInfo.lastEnergy -= Rules.getBulletDamage(e.getBullet().getPower());
+		if (tInfo != null) tInfo.expectedEnergy -= Rules.getBulletDamage(e.getBullet().getPower());
 		numHit++;
     }
 
     public void onHitRobot(HitRobotEvent e) {
 		EnemyInfo tInfo = (EnemyInfo) enemyInfos.get((Object) e.getName());
-    	if (tInfo != null) tInfo.lastEnergy -= Rules.ROBOT_HIT_DAMAGE;
+    	if (tInfo != null) tInfo.expectedEnergy -= Rules.ROBOT_HIT_DAMAGE;
 		setBackAsFront(this, e.getBearingRadians() + getHeadingRadians()); // ram
     }	
 
@@ -1317,7 +1394,7 @@ public class Spread extends TeamRobot {
 	public double checkDanger(EnemyWave surfWave, Point2D.Double position) {
         double factor = getFactor(surfWave, position);
 		int index = factorIndex(surfWave, factor);
-		double distance = position.distance(surfWave.fireLocation) - surfWave.distanceTraveled;
+		double distance = Math.max(1.0, position.distance(surfWave.fireLocation) - surfWave.distanceTraveled);
 		return surfWave.buffer[index]/distance;
 	}
 /*
@@ -1578,7 +1655,6 @@ randomDirection, (int) randomDirection);
 				}
 				//setTurnRightRadians(Utils.normalRelativeAngle(FAR_HALF_PI + absoluteBearing(_myLocation, _enemyLocation) - getHeadingRadians()));
 			}
-			goTo(nearestCorner(_myLocation));
 			return 0;
 		}
 	
@@ -1637,7 +1713,6 @@ randomDirection, (int) randomDirection);
 		//goAngle = wallSmoothing(_myLocation, goAngle); 
 		//setBackAsFront(this, goAngle);
 		//setMaxVelocity(velocity);
-		goTo(bestPosition);
 		lastSurfWave = surfWave;
 		//lastSurfDir = surfDir;
 		return goAngle;
@@ -1652,18 +1727,20 @@ randomDirection, (int) randomDirection);
         int direction;
 		private static double MAX_DISTANCE = Math.hypot(1000, 1000);
 		double[] info;
-		static Vector[] factorLogs = new Vector[ROBOT_INDEXES];
+		int robotIndex;
+		static ArrayList<Vector> factorLogs = new ArrayList<>();
 		Vector factorLog;
 		static Vector factorLogFlat = new Vector(10000); // flat movement
 		double maxEscapeAngle;
 		double[] buffer;
 			
         public EnemyWave(int robotIndex, double enemyBulletPower, double[] _info, Point2D.Double _fireLocation) {
+            this.robotIndex = robotIndex;
             bulletVelocity = bulletVelocity(enemyBulletPower);
 			maxEscapeAngle = maxEscapeAngle(bulletVelocity);
 			info = _info;
 			fireLocation = _fireLocation;
-			factorLog = factorLogs[robotIndex];
+			factorLog = factorLogs.get(robotIndex);
 			
 			updateBuffer(); // make buffer;
 		} // ctor
@@ -1694,11 +1771,12 @@ randomDirection, (int) randomDirection);
 			
 			// make buffer
 			// double angleThreshold = Math.atan(18.0 / fireLocation.distance(_myLocation)); // 18.0
-			double angleThreshold = Math.atan(1.0 / fireLocation.distance(_myLocation)); // pixel accuracy
-			double botHalfWidthRadians = Math.atan((51.0  / 2.0) / fireLocation.distance(_myLocation));
+			double dist = Math.max(1.0, fireLocation.distance(_myLocation));
+			double angleThreshold = Math.atan(1.0 / dist); // pixel accuracy
+			double botHalfWidthRadians = Math.atan((51.0  / 2.0) / dist);
 			
 			final int binSize = (int) (maxEscapeAngle * 2.0 / angleThreshold) + 1;
-			final int binBotHalfWidth = (int) (maxEscapeAngle * 2.0 / botHalfWidthRadians) + 1;
+			final int binBotHalfWidth = (int) (botHalfWidthRadians / angleThreshold) + 1;
 			buffer = new double[binSize];
 			for (int i = 0; i < NUM_NEAREST; i++) {
 				if (nearestLogs[i] != null) {
@@ -1714,10 +1792,11 @@ randomDirection, (int) randomDirection);
 					}*/
 					int xLow = Math.max(0, index - binBotHalfWidth);
 					int xHigh = Math.min(binSize - 1, index + binBotHalfWidth);
+					double invDiff = nearestLogs[i].weight / (diffs[i] + 1e-6);
 	      		    for (int x = 0; x < binSize; x++) { // bin smoothing
-						double increment = nearestLogs[i].weight / diffs[i];
+						double increment = invDiff;
 						if (x < xLow || x > xHigh) 
-							increment = nearestLogs[i].weight / (square(index - x) + 1) / diffs[i];
+							increment = invDiff / (square(index - x) + 1);
       			      	buffer[x] += increment;
 					}							
 				}
@@ -1727,8 +1806,10 @@ randomDirection, (int) randomDirection);
 
 	private static final double WALL_STICK = 160; // 160
     public double wallSmoothing(Point2D.Double botLocation, double angle) {
+		double origAngle = angle;
 		double angle2 = angle;
-        while (true) {
+		int iter = 0;
+        while (iter++ < 130) {
 			if (_moveFieldRect.contains(project(botLocation, angle, WALL_STICK))) { // 160
 				return angle;
 			} else if (_moveFieldRect.contains(project(botLocation, angle2, WALL_STICK))) {
@@ -1737,11 +1818,13 @@ randomDirection, (int) randomDirection);
             angle += 0.05;
 			angle2 -= 0.05;
         }
+		return origAngle;
     }
 
     public double wallSmoothing(Point2D.Double botLocation, double angle, int orientation) {
 		double increment = orientation * 0.05;
-        while (!_moveFieldRect.contains(project(botLocation, angle, WALL_STICK))) {
+		int iter = 0;
+        while (!_moveFieldRect.contains(project(botLocation, angle, WALL_STICK)) && iter++ < 130) {
             angle += increment;
         }
         return angle;
@@ -1856,7 +1939,7 @@ randomDirection, (int) randomDirection);
 
 	private static double normalize(double min, double x, double max) {
 		double width = max - min;
-		return (limit(min, x, max) + width / 2.0) / width;
+		return (limit(min, x, max) - min) / width;
 	}
 
 	static class FactorLog {
@@ -1875,10 +1958,9 @@ randomDirection, (int) randomDirection);
 		double r = 0.0;
 		for (int i = 0; i < SIZE; i++) {
 			double d = x1[i] - x2[i];
-//			r += d * d;
-			r += Math.sqrt(d * d);
+			r += d * d;
 		}
-		return r;
+		return Math.sqrt(r);
 	}
 
 	static class FireTimeLog {
