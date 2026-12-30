@@ -12,6 +12,7 @@
 // version 0.7: in melee, no weight on fired response
 // version 0.8: reduced dimension, low weight on wall distance
 // version 0.9: no weight on fired response
+// version 1.0: NUM_NEAREST tweak
 
 package stelo;
 
@@ -763,7 +764,7 @@ public class Spread extends TeamRobot {
 		final double bulletSpeed = (20.0 - 3.0 * bulletPower);
 		
 		int rn = robotNameToNum(e.getName());
-		final int NUM_NEAREST = Math.max(Math.min(50, fireTimeLog[rn].size()), fireTimeLog[rn].size() / 100);
+		final int NUM_NEAREST = Math.max(Math.min(10, fireTimeLog[rn].size()), fireTimeLog[rn].size() / 40);
 		FireTimeLog[] nearestLogs = new FireTimeLog[NUM_NEAREST];
 		double[] diffs = new double[NUM_NEAREST];
 		{ // find k-nearest neighbors
@@ -1670,7 +1671,7 @@ randomDirection, (int) randomDirection);
 		public void updateBuffer() {
 			Vector log = factorLog;
 			if (flattening) log = factorLogFlat;
-			final int NUM_NEAREST = Math.max(Math.min(50, log.size()), log.size() / 100);
+			final int NUM_NEAREST = Math.max(Math.min(10, log.size()), log.size() / 40);
 			FactorLog[] nearestLogs = new FactorLog[NUM_NEAREST];
 			double[] diffs = new double[NUM_NEAREST];
 			int maxIndex = 0;
